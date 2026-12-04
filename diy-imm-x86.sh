@@ -127,3 +127,4 @@ rm -rf feeds/packages/net/daed
 rm -rf feeds/luci/applications/luci-app-daed
 git clone https://github.com/QiuSimons/luci-app-daeuniverse package/deng/luci-app-daeuniverse
 git clone https://github.com/QiuSimons/vmlinux-btf package/deng/vmlinux-btf
+git clone https://github.com/kenzok8/openwrt-honk package/deng/luci-app-honk
