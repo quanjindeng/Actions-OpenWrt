@@ -82,6 +82,9 @@ jobs:
         upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
         sudo timedatectl set-timezone "$TZ"
 
+    - name: 安装 Zig 编译器以用于 honk核心编译
+      uses: mlugg/setup-zig@v2
+ 
     - name: 克隆源码
       working-directory: /mnt/workdir
       run: |
