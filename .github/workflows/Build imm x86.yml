@@ -98,42 +98,84 @@ jobs:
         echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
         echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-        LLVM_CONFIG="$(command -v llvm-config || find /usr/bin -maxdepth 1 -type f \
-          -name 'llvm-config-*' -executable | sort -V | tail -n 1)"
+        # 定位 LLVM；优先使用系统默认的 llvm-config，否则选择已安装的最高版本。
+        LLVM_CONFIG="$(command -v llvm-config || true)"
+        if [ -z "$LLVM_CONFIG" ]; then
+          LLVM_CONFIG="$(find /usr/bin -maxdepth 1 -type f \
+            -name 'llvm-config-*' -executable | sort -V | tail -n 1)"
+        fi
 
         if [ -z "$LLVM_CONFIG" ]; then
           echo "找不到 llvm-config；请安装 LLVM 开发包" >&2
           exit 1
         fi
 
+        LLVM_VERSION="$("$LLVM_CONFIG" --version)"
+        LLVM_MAJOR="${LLVM_VERSION%%.*}"
+        LLVM_PREFIX="$("$LLVM_CONFIG" --prefix)"
+
+        # bpf-linker 最新发布版提供这些 LLVM feature。
+        # 明确选择匹配项，禁止意外落回默认的 llvm-23。
+        case "$LLVM_MAJOR" in
+          21|22|23)
+            BPF_LINKER_FEATURE="llvm-$LLVM_MAJOR"
+            ;;
+          *)
+            echo "检测到 LLVM $LLVM_VERSION，但当前脚本未配置对应的 bpf-linker feature。" >&2
+            echo "请确认最新 bpf-linker 是否支持 llvm-$LLVM_MAJOR，再更新此 case。" >&2
+            exit 1
+            ;;
+        esac
+
         LLVM_LIBDIR="$("$LLVM_CONFIG" --libdir)"
         if [ ! -e "$LLVM_LIBDIR/libLLVM.so" ]; then
-          echo "找不到 $LLVM_LIBDIR/libLLVM.so；请安装与 llvm-config 版本匹配的 llvm-<版本>-dev" >&2
+          echo "找不到 $LLVM_LIBDIR/libLLVM.so；请安装与 llvm-config 匹配的 LLVM 开发包" >&2
           exit 1
         fi
 
+        # bpf-linker 的构建过程会从 PATH 查找 llvm-config。
+        # 放置一个明确指向已检测版本的 llvm-config，避免找到不同主版本。
+        LLVM_LINKER_BIN="$(mktemp -d)"
+        ln -s "$LLVM_CONFIG" "$LLVM_LINKER_BIN/llvm-config"
+        export PATH="$LLVM_LINKER_BIN:$LLVM_PREFIX/bin:$PATH"
+        echo "$LLVM_LINKER_BIN" >> "$GITHUB_PATH"
+        echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
+
+        # 同时向 llvm-sys 指定匹配的 LLVM 安装前缀。
+        export LLVM_PREFIX
         export LLVM_CONFIG_PATH="$LLVM_CONFIG"
+        export "LLVM_SYS_${LLVM_MAJOR}0_PREFIX=$LLVM_PREFIX"
         export LIBRARY_PATH="$LLVM_LIBDIR${LIBRARY_PATH:+:$LIBRARY_PATH}"
         export LD_LIBRARY_PATH="$LLVM_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-        cargo install bpf-linker --locked
+        echo "检测到 LLVM: $LLVM_VERSION"
+        echo "使用 bpf-linker feature: $BPF_LINKER_FEATURE"
+
+        # 不锁死 bpf-linker 版本：安装 crates.io 上最新发布版，
+        # --force 确保覆盖 runner 上可能已有的旧版本。
+        cargo install bpf-linker --locked --force \
+          --no-default-features --features "$BPF_LINKER_FEATURE"
+
         cargo install cargo-zigbuild --locked
 
-        # 某些 Ubuntu 镜像只提供带版本号的 llvm-strip。
+        # 优先选取与 LLVM 主版本一致的 llvm-strip。
+        LLVM_STRIP="$LLVM_PREFIX/bin/llvm-strip"
+        if [ ! -x "$LLVM_STRIP" ]; then
+          LLVM_STRIP="$(command -v "llvm-strip-$LLVM_MAJOR" || true)"
+        fi
+        if [ -z "$LLVM_STRIP" ] || [ ! -x "$LLVM_STRIP" ]; then
+          echo "找不到与 LLVM $LLVM_MAJOR 匹配的 llvm-strip" >&2
+          exit 1
+        fi
         if ! command -v llvm-strip >/dev/null 2>&1; then
-          LLVM_STRIP="$(find /usr/bin -maxdepth 1 -type f \
-            -name 'llvm-strip-*' -executable -print -quit)"
-          if [ -z "$LLVM_STRIP" ]; then
-            echo "找不到 llvm-strip" >&2
-            exit 1
-          fi
           sudo ln -s "$LLVM_STRIP" /usr/local/bin/llvm-strip
         fi
 
-        # 在编译前验证依赖，缺少工具时让工作流在这里失败并给出明确提示。
+        # 验证安装结果。
         go version
         rustc --version
         zig version
+        llvm-config --version
         bpf-linker --version
         cargo zigbuild --version
         clang --version
@@ -274,10 +316,16 @@ jobs:
       id: organize
       if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
       run: |
-        cd openwrt/bin/targets/*/*
+        set -euo pipefail
+        TARGET_DIR="$(find openwrt/bin/targets -mindepth 2 -maxdepth 2 -type d -print -quit)"
+        if [ -z "$TARGET_DIR" ]; then
+        echo "找不到固件输出目录；请检查前面的编译步骤是否成功" >&2
+        exit 1
+        fi
+        cd "$TARGET_DIR"
         rm -rf packages profiles.json *.manifest *-kernel.bin *-rootfs.img *-rootfs.img.gz sha256sums
-        echo "FIRMWARE=$PWD" >> $GITHUB_ENV
-        echo "status=success" >> $GITHUB_OUTPUT
+        echo "FIRMWARE=$PWD" >> "$GITHUB_ENV"
+        echo "status=success" >> "$GITHUB_OUTPUT"
 
     - name: 上传固件
       uses: actions/upload-artifact@v7
@@ -296,7 +344,7 @@ jobs:
 
     - name: 发布固件
       uses: softprops/action-gh-release@v2
-      if: steps.tag.outputs.status == 'success' && !cancelled()
+      if: steps.tag.outputs.status == 'success' && steps.organize.outputs.status == 'success' && !cancelled()
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
