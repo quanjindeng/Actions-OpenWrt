@@ -98,6 +98,24 @@ jobs:
         echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
         echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+        LLVM_CONFIG="$(command -v llvm-config || find /usr/bin -maxdepth 1 -type f \
+          -name 'llvm-config-*' -executable | sort -V | tail -n 1)"
+
+        if [ -z "$LLVM_CONFIG" ]; then
+          echo "找不到 llvm-config；请安装 LLVM 开发包" >&2
+          exit 1
+        fi
+
+        LLVM_LIBDIR="$("$LLVM_CONFIG" --libdir)"
+        if [ ! -e "$LLVM_LIBDIR/libLLVM.so" ]; then
+          echo "找不到 $LLVM_LIBDIR/libLLVM.so；请安装与 llvm-config 版本匹配的 llvm-<版本>-dev" >&2
+          exit 1
+        fi
+
+        export LLVM_CONFIG_PATH="$LLVM_CONFIG"
+        export LIBRARY_PATH="$LLVM_LIBDIR${LIBRARY_PATH:+:$LIBRARY_PATH}"
+        export LD_LIBRARY_PATH="$LLVM_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
         cargo install bpf-linker --locked
         cargo install cargo-zigbuild --locked
 
