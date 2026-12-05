@@ -177,7 +177,7 @@ jobs:
         zig version
         llvm-config --version
         bpf-linker --version
-        cargo zigbuild --version
+        cargo zigbuild --help
         clang --version
         llvm-strip --version
         file --version
