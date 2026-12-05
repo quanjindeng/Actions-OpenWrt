@@ -20,7 +20,6 @@ env:
   UPLOAD_FIRMWARE: true
   UPLOAD_RELEASE: true
   TZ: Asia/Shanghai
-  USE_CCACHE: 1
 
 jobs:
   build:
@@ -202,21 +201,14 @@ jobs:
     - name: 安装feeds
       run: cd openwrt && ./scripts/feeds install -a
 
-    - name: 加载自定义配置并强制开启 ccache
+    - name: 加载自定义配置
       run: |
         [ -e files ] && mv files openwrt/files
         [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
-        # 强制在内核配置中启用 ccache 机制
-        echo "CONFIG_CCACHE=y" >> openwrt/.config
         chmod +x $DIY_P2_SH
         cd openwrt
         $GITHUB_WORKSPACE/$DIY_P2_SH
-
-    - name: 确保 ccache 基础目录存在
-      run: |
-        # 仅需为 ccache 创建预留目录。Toolchain 和 host 会由 make 自动生成真实物理目录。
-        mkdir -p /mnt/workdir/openwrt/.ccache
-
+   
     - name: 验证 Kconfig / 配置冲突（快速失败并打印定位信息）
       run: |
         cd openwrt
@@ -231,37 +223,6 @@ jobs:
         fi
         echo "Kconfig 检查通过"
 
-    - name: 恢复工具链缓存
-      uses: actions/cache@v4
-      with:
-        # 使用通配符涵盖附带 GCC 版本的 toolchain 实际目录，并修正 host 目录名
-        # 去除 $GITHUB_WORKSPACE 软链接冗余，严格指定物理挂载路径
-        path: |
-          /mnt/workdir/openwrt/staging_dir/toolchain-*
-          /mnt/workdir/openwrt/staging_dir/host
-        key: ${{ runner.os }}-toolchain-x86-${{ hashFiles('openwrt/include/version.mk', 'openwrt/.config') }}
-        restore-keys: |
-          ${{ runner.os }}-toolchain-x86-
-
-    - name: 恢复编译缓存 (ccache)
-      uses: actions/cache@v4
-      with:
-        path: |
-          /mnt/workdir/openwrt/.ccache
-        key: ${{ runner.os }}-ccache-x86-${{ github.ref_name }}-${{ hashFiles('openwrt/.config') }}
-        restore-keys: |
-          ${{ runner.os }}-ccache-x86-${{ github.ref_name }}-
-          ${{ runner.os }}-ccache-x86-
-          ${{ runner.os }}-ccache-
-
-    - name: 显示缓存恢复情况
-      run: |
-        echo "=== 缓存恢复检查 ==="
-        ls -la /mnt/workdir/openwrt/staging_dir/ || true
-        du -sh /mnt/workdir/openwrt/staging_dir/toolchain-* 2>/dev/null || echo "toolchain 缓存暂未生成"
-        du -sh /mnt/workdir/openwrt/staging_dir/host 2>/dev/null || echo "host 缓存暂未生成"
-        du -sh /mnt/workdir/openwrt/.ccache 2>/dev/null || echo "ccache 缓存暂未生成"
-
     - name: 下载软件包
       id: package
       run: |
@@ -271,20 +232,12 @@ jobs:
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
 
-    - name: 配置 ccache（用于编译）
-      run: |
-        export CCACHE_DIR=/mnt/workdir/openwrt/.ccache
-        ccache -M 5G || true
-        echo "CCACHE_DIR=$CCACHE_DIR" >> $GITHUB_ENV
-
     - name: 编译固件
       id: compile
-      env:
-        CCACHE_DIR: /mnt/workdir/openwrt/.ccache
       run: |
         cd openwrt
         echo -e "$(nproc) thread compile"
-        if make -j$(nproc) CCACHE_ENABLE=1; then
+        if make -j$(nproc) ; then
           echo "并行编译成功"
         else
           echo "并行编译失败，尝试单线程并输出详细日志"
@@ -294,19 +247,6 @@ jobs:
         grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME || true
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
-
-    - name: 显示编译缓存统计
-      if: always()
-      run: |
-        echo "=== ccache 编译统计 ==="
-        if command -v ccache &> /dev/null; then
-          ccache -s || true
-        fi
-        echo ""
-        echo "=== 缓存大小统计 (验证真实路径体积) ==="
-        du -sh /mnt/workdir/openwrt/staging_dir/toolchain-* 2>/dev/null || true
-        du -sh /mnt/workdir/openwrt/staging_dir/host 2>/dev/null || true
-        du -sh /mnt/workdir/openwrt/.ccache 2>/dev/null || true
 
     - name: 检查磁盘空间
       if: (!cancelled())
