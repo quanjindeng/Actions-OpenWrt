@@ -79,11 +79,48 @@ jobs:
         libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
         ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
         python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
-        upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+        upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd file llvm-dev libclang-dev
         sudo timedatectl set-timezone "$TZ"
 
-    - name: 安装 Zig 编译器以用于 honk核心编译
+    - name: 安装 Go
+      uses: actions/setup-go@v6
+      with:
+        go-version: '1.26.10'
+
+    - name: 安装 Zig 编译器
       uses: mlugg/setup-zig@v2
+
+    - name: 安装 Rust 与预编译工具
+      uses: dtolnay/rust-toolchain@stable
+      
+    - name: 安装 dae / honk-core 预编译依赖
+      run: |
+        echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+        cargo install bpf-linker --locked
+        cargo install cargo-zigbuild --locked
+
+        # 某些 Ubuntu 镜像只提供带版本号的 llvm-strip。
+        if ! command -v llvm-strip >/dev/null 2>&1; then
+          LLVM_STRIP="$(find /usr/bin -maxdepth 1 -type f \
+            -name 'llvm-strip-*' -executable -print -quit)"
+          if [ -z "$LLVM_STRIP" ]; then
+            echo "找不到 llvm-strip" >&2
+            exit 1
+          fi
+          sudo ln -s "$LLVM_STRIP" /usr/local/bin/llvm-strip
+        fi
+
+        # 在编译前验证依赖，缺少工具时让工作流在这里失败并给出明确提示。
+        go version
+        rustc --version
+        zig version
+        bpf-linker --version
+        cargo zigbuild --version
+        clang --version
+        llvm-strip --version
+        file --version
  
     - name: 克隆源码
       working-directory: /mnt/workdir
