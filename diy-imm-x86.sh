@@ -125,7 +125,7 @@ git clone https://github.com/Openwrt-Passwall/openwrt-passwall2 package/deng/pas
 # 移除 luci-app-dae过时的luci版本与依赖
 rm -rf feeds/packages/net/daed
 rm -rf feeds/luci/applications/luci-app-daed
-# git clone https://github.com/QiuSimons/luci-app-daeuniverse package/deng/luci-app-daeuniverse
+git clone https://github.com/QiuSimons/luci-app-daeuniverse package/deng/luci-app-daeuniverse
 git clone https://github.com/QiuSimons/vmlinux-btf package/deng/vmlinux-btf
 git clone https://github.com/kenzok8/openwrt-honk package/deng/luci-app-honk
 
