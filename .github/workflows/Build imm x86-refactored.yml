@@ -1,5 +1,6 @@
 # ImmortalWrt x86_64 固件编译工作流
 # 缓存源码下载、ccache、Go/Rust 依赖；禁用 Honk，保留 DAE / FlowCone。
+# Release 资产顺序上传、文件名冲突预检，并通过 GitHub API 验证附件完整性。
 
 name: 编译 ImmortalWrt x86_64 固件
 
@@ -557,12 +558,37 @@ jobs:
           | Honk 核心 | 已禁用；保留 DAE 和 FlowCone |
           | 构建环境 | ubuntu-24.04 |
 
-          最终 OpenWrt 配置见 `config.build`。
-          发布文件的 SHA-256 校验值见 `SHA256SUMS`。
+          最终 OpenWrt 配置见 \`config.build\`。
+          发布文件的 SHA-256 校验值见 \`SHA256SUMS\`。
+          OpenWrt 原始校验清单（如存在）见 \`openwrt-sha256sums\`。
           EOF
+
+          # OpenWrt 原始清单名为 sha256sums；本流程另生成 SHA256SUMS。
+          # 避免两个 Release 资产仅大小写不同，降低 GitHub 名称规范化冲突风险。
+          if [[ -f "$TARGET_DIR/sha256sums" ]]; then
+            if [[ -e "$TARGET_DIR/openwrt-sha256sums" ]]; then
+              echo '::error::目标文件 openwrt-sha256sums 已存在，拒绝覆盖。'
+              exit 1
+            fi
+            mv "$TARGET_DIR/sha256sums" "$TARGET_DIR/openwrt-sha256sums"
+            echo '已将 OpenWrt 原始校验清单重命名为 openwrt-sha256sums。'
+          fi
 
           (cd "$TARGET_DIR" && find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%f\0' \
             | sort -z | xargs -0r sha256sum > SHA256SUMS)
+
+          # 上传前检查资产文件名（忽略大小写）必须唯一。
+          declare -A RELEASE_ASSET_NAMES=()
+          while IFS= read -r -d '' asset_path; do
+            asset_name="${asset_path##*/}"
+            asset_key="${asset_name,,}"
+            if [[ -n "${RELEASE_ASSET_NAMES[$asset_key]+x}" ]]; then
+              printf 'Release 资产文件名冲突：%s 与 %s（忽略大小写后相同）\n' \
+                "${RELEASE_ASSET_NAMES[$asset_key]}" "$asset_name" >&2
+              exit 1
+            fi
+            RELEASE_ASSET_NAMES[$asset_key]="$asset_name"
+          done < <(find "$TARGET_DIR" -maxdepth 1 -type f -print0)
 
           echo "target_dir=$TARGET_DIR" >> "$GITHUB_OUTPUT"
           echo "build_time=$BUILD_TIME" >> "$GITHUB_OUTPUT"
@@ -614,10 +640,11 @@ jobs:
           | Honk 核心 | 已禁用；保留 DAE 和 FlowCone |
           | 构建配置 | \`config.build\` |
           | 校验文件 | \`SHA256SUMS\` |
+          | OpenWrt 原始校验清单 | \`openwrt-sha256sums\`（如存在） |
 
           ### 构建说明
           - 本次固件基于 ImmortalWrt \`${REPO_BRANCH}\` 分支及上方记录的提交构建。
-          - Honk 已通过 `DAEU_WITH_HONK` 选项关闭，DAE 核心保持启用；不再进入独立的 nightly Rust / eBPF LLVM / bpf-linker 构建流程。
+          - Honk 已通过 \`DAEU_WITH_HONK\` 选项关闭，DAE 核心保持启用；不再进入独立的 nightly Rust / eBPF LLVM / bpf-linker 构建流程。
           - 刷写前请使用随附的 SHA-256 校验文件检查下载完整性。
           EOF
 
@@ -625,6 +652,7 @@ jobs:
           echo "name=$RELEASE_NAME" >> "$GITHUB_OUTPUT"
 
       - name: 发布 GitHub Release
+        id: publish_release
         if: steps.release_meta.outputs.tag != '' && steps.package.outputs.target_dir != ''
         uses: softprops/action-gh-release@v3
         env:
@@ -635,11 +663,53 @@ jobs:
           body_path: release-notes.md
           files: /mnt/workdir/openwrt/${{ steps.package.outputs.target_dir }}/*
           fail_on_unmatched_files: true
-          overwrite_files: true
+          # 每次运行使用独立 Tag；顺序上传以避免并发资产元数据更新产生竞态。
+          preserve_order: true
+          # 新 Tag 不应存在旧附件；不删除已有资产，避免不必要的 DELETE / PATCH。
+          overwrite_files: false
           draft: false
           prerelease: false
           make_latest: true
           generate_release_notes: false
+
+      - name: 验证 GitHub Release 附件
+        if: steps.publish_release.outcome == 'success' && steps.package.outputs.target_dir != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
+          TARGET_DIR: /mnt/workdir/openwrt/${{ steps.package.outputs.target_dir }}
+        run: |
+          set -euo pipefail
+          echo '正在从 GitHub API 检查 Release 附件……'
+          RELEASE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}")"
+          EXPECTED=0
+          while IFS= read -r -d '' local_file; do
+            asset_name="${local_file##*/}"
+            local_size="$(stat -c '%s' "$local_file")"
+            remote_size="$(jq -r --arg name "$asset_name" '.assets[] | select(.name == $name) | .size' <<< "$RELEASE_JSON" | head -n1)"
+            if [[ -z "$remote_size" || "$remote_size" == 'null' ]]; then
+              echo "::error::Release 缺少附件：${asset_name}"
+              exit 1
+            fi
+            if [[ "$remote_size" != "$local_size" ]]; then
+              echo "::error::附件大小不一致：${asset_name}（本地 ${local_size}，远端 ${remote_size}）"
+              exit 1
+            fi
+            printf '✓ %s（%s 字节）\n' "$asset_name" "$local_size"
+            EXPECTED=$((EXPECTED + 1))
+          done < <(find "$TARGET_DIR" -maxdepth 1 -type f -print0)
+
+          if [[ "$EXPECTED" -eq 0 ]]; then
+            echo '::error::没有找到待验证的 Release 附件。'
+            exit 1
+          fi
+          {
+            echo '## Release 附件验证'
+            echo "- Tag：\`${RELEASE_TAG}\`"
+            echo "- 验证通过：${EXPECTED} 个附件"
+            echo '- 检查项目：远端附件存在且文件大小与本地一致。'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 上传构建诊断日志
         if: always()
