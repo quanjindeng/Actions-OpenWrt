@@ -225,7 +225,7 @@ jobs:
           cp .config logs/config.input
 
           # 确认上游仍提供独立的 DAE / Honk 开关；接口变化时安全停止。
-          DAEU_PACKAGE_DIR="package/deng/luci-app-daeuniverse"
+          DAEU_PACKAGE_DIR="package/deng/daeuniverse/luci-app-daeuniverse"
           if [[ ! -d "$DAEU_PACKAGE_DIR" ]] || \
              ! grep -qE 'config[[:space:]]+DAEU_WITH_HONK' "$DAEU_PACKAGE_DIR/Makefile" || \
              ! grep -qE 'config[[:space:]]+DAEU_WITH_DAE' "$DAEU_PACKAGE_DIR/Makefile"; then
