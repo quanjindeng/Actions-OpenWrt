@@ -1,0 +1,773 @@
+# ImmortalWrt x86_64 固件编译工作流
+# 缓存源码下载、ccache、Go/Rust 依赖；禁用 Honk，保留 DAE / FlowCone。
+# Release 资产顺序上传、文件名冲突预检，并通过 GitHub API 验证附件完整性。
+
+name: 编译 ImmortalWrt x86_64 固件
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 16 4,9,14,19,24,28,31 * *'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  REPO_URL: https://github.com/immortalwrt/immortalwrt
+  REPO_BRANCH: master
+  FEEDS_CONF: feeds.conf.default
+  CONFIG_FILE: .config-imm-x86
+  DIY_P1_SH: diy-part1.sh
+  DIY_P2_SH: diy-imm-x86.sh
+  UPLOAD_FIRMWARE: 'true'
+  UPLOAD_RELEASE: 'true'
+  TZ: Asia/Shanghai
+  GOTOOLCHAIN: auto
+  CCACHE_DIR: /mnt/workdir/openwrt/.ccache
+  CCACHE_MAXSIZE: 5G
+  CCACHE_COMPRESS: 'true'
+  CCACHE_COMPRESSLEVEL: '6'
+  KEEP_WORKFLOW_RUNS: '3'
+  WORKFLOW_RETENTION_DAYS: '1'
+
+jobs:
+  build:
+    name: 固件编译 · x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: 准备编译工作目录
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt/workdir
+          sudo chown "$USER:$(id -gn)" /mnt/workdir
+
+      - name: 扩展可用磁盘空间
+        uses: easimon/maximize-build-space@v8
+        with:
+          root-reserve-mb: 2048
+          swap-size-mb: 4096
+          build-mount-path: /mnt/workdir
+          overprovision-lvm: 'true'
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+
+      - name: 检出构建脚本与配置
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: 显示 Runner 环境信息
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '## Runner 运行环境' >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          printf '处理器：'; nproc
+          lscpu | grep -E 'Model name|CPU\(s\)|Thread|Core|Socket' | head -n 8
+          printf '\n内存：\n'
+          free -h
+          printf '\n磁盘：\n'
+          df -hT
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 安装主机编译依赖
+        shell: bash
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl \
+            device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gh jq libgnutls28-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm \
+            llvm-dev libclang-dev lrzsz mkisofs msmtp nano ninja-build \
+            7zip patch pkgconf python3 python3-pip python3-ply \
+            python3-docutils python3-pyelftools qemu-utils re2c rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip \
+            vim wget xmlto xxd zlib1g-dev zstd file
+
+      - name: 安装 Go 工具链
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.x'
+          cache: false
+
+      - name: 安装 FlowCone 所需的稳定版 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+
+      - name: 克隆 ImmortalWrt 源码
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --single-branch --branch "$REPO_BRANCH" \
+            "$REPO_URL" /mnt/workdir/openwrt
+          ln -sfn /mnt/workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
+          mkdir -p /mnt/workdir/openwrt/dl /mnt/workdir/openwrt/.ccache \
+            /mnt/workdir/openwrt/logs
+
+      - name: 恢复源码下载与编译缓存
+        uses: actions/cache@v5
+        with:
+          path: |
+            /mnt/workdir/openwrt/dl
+            /mnt/workdir/openwrt/.ccache
+          key: ${{ runner.os }}-immortalwrt-${{ env.REPO_BRANCH }}-${{ hashFiles('feeds.conf.default', '.config-imm-x86', 'diy-part1.sh', 'diy-imm-x86.sh') }}
+          restore-keys: |
+            ${{ runner.os }}-immortalwrt-${{ env.REPO_BRANCH }}-
+
+      - name: 准备 Go 与 Cargo 缓存目录
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cache/go-build" "$HOME/go/pkg/mod" \
+            "$HOME/.cargo/registry" "$HOME/.cargo/git"
+
+      - name: 恢复 Go / Rust 依赖缓存
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-go-1.26-rust-stable-${{ hashFiles('diy-imm-x86.sh') }}
+          restore-keys: |
+            ${{ runner.os }}-go-1.26-rust-stable-
+
+      - name: 配置自定义软件源
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "$GITHUB_WORKSPACE/$FEEDS_CONF" ]]; then
+            install -m 0644 "$GITHUB_WORKSPACE/$FEEDS_CONF" feeds.conf.default
+          fi
+          if [[ ! -f "$GITHUB_WORKSPACE/$DIY_P1_SH" ]]; then
+            echo "缺少必需脚本： $DIY_P1_SH" >&2
+            exit 1
+          fi
+          bash "$GITHUB_WORKSPACE/$DIY_P1_SH"
+
+      - name: 更新软件源
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a 2>&1 | tee logs/feeds-update.log
+
+      - name: 安装软件源中的软件包定义
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/feeds install -a 2>&1 | tee logs/feeds-install.log
+
+      - name: 加载自定义文件与固件配置
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -d "$GITHUB_WORKSPACE/files" ]]; then
+            mkdir -p files
+            rsync -a "$GITHUB_WORKSPACE/files/" files/
+          fi
+          if [[ ! -f "$GITHUB_WORKSPACE/$CONFIG_FILE" ]]; then
+            echo "缺少必需配置文件： $CONFIG_FILE" >&2
+            exit 1
+          fi
+          if [[ ! -f "$GITHUB_WORKSPACE/$DIY_P2_SH" ]]; then
+            echo "缺少必需脚本： $DIY_P2_SH" >&2
+            exit 1
+          fi
+          install -m 0644 "$GITHUB_WORKSPACE/$CONFIG_FILE" .config
+          bash "$GITHUB_WORKSPACE/$DIY_P2_SH"
+
+      - name: 移除独立 Honk 软件包源码
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          # DIY 软件源也会单独拉取 luci-app-honk 源码。
+          # 保留 daeuniverse 组合应用，但仅启用 DAE 核心。
+          if [[ -d package/deng/luci-app-honk ]]; then
+            rm -rf package/deng/luci-app-honk
+            echo '已移除独立软件包 package/deng/luci-app-honk。'
+          fi
+
+      - name: 解析配置并禁用 Honk
+        id: config
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+
+          # 保存 DIY 脚本处理后的原始配置，供后续比较和故障诊断。
+          cp .config logs/config.input
+
+          # 确认上游仍提供独立的 DAE / Honk 开关；接口变化时安全停止。
+          DAEU_PACKAGE_DIR="package/deng/daeuniverse/luci-app-daeuniverse"
+          if [[ ! -d "$DAEU_PACKAGE_DIR" ]] || \
+             ! grep -qE 'config[[:space:]]+DAEU_WITH_HONK' "$DAEU_PACKAGE_DIR/Makefile" || \
+             ! grep -qE 'config[[:space:]]+DAEU_WITH_DAE' "$DAEU_PACKAGE_DIR/Makefile"; then
+            echo '错误：未找到 luci-app-daeuniverse 的 DAEU_WITH_HONK / DAEU_WITH_DAE 配置项。' >&2
+            echo '上游软件包配置接口可能已变化；为防止意外编译 Honk，已停止构建。' >&2
+            exit 1
+          fi
+
+          # 仅调整本次固件配置：关闭 Honk，保留 DAE，并请求启用 ccache。
+          python3 - <<'PYCONFIG'
+          from pathlib import Path
+          import re
+
+          path = Path('.config')
+          original = path.read_text(encoding='utf-8').splitlines()
+          output = []
+          disabled = set()
+          dae_seen = False
+          ccache_seen = False
+
+          for line in original:
+              match = re.match(r'^(CONFIG_[A-Za-z0-9_.-]+)=(.*)$', line)
+              if match:
+                  symbol, value = match.groups()
+                  if 'honk' in symbol.lower():
+                      disabled.add(symbol)
+                      output.append(f'# {symbol} is not set')
+                      continue
+                  if symbol == 'CONFIG_DAEU_WITH_DAE':
+                      output.append('CONFIG_DAEU_WITH_DAE=y')
+                      dae_seen = True
+                      continue
+                  if symbol == 'CONFIG_CCACHE':
+                      output.append('CONFIG_CCACHE=y')
+                      ccache_seen = True
+                      continue
+
+              if line == '# CONFIG_DAEU_WITH_DAE is not set':
+                  output.append('CONFIG_DAEU_WITH_DAE=y')
+                  dae_seen = True
+              elif line == '# CONFIG_CCACHE is not set':
+                  output.append('CONFIG_CCACHE=y')
+                  ccache_seen = True
+              else:
+                  output.append(line)
+
+          if not any('CONFIG_DAEU_WITH_HONK' in line for line in output):
+              output.append('# CONFIG_DAEU_WITH_HONK is not set')
+          if not dae_seen:
+              output.append('CONFIG_DAEU_WITH_DAE=y')
+          if not ccache_seen:
+              output.append('CONFIG_CCACHE=y')
+
+          for symbol in (
+              'CONFIG_PACKAGE_honk',
+              'CONFIG_PACKAGE_luci-app-honk',
+              'CONFIG_PACKAGE_luci-i18n-honk-zh-cn',
+          ):
+              if not any(line.startswith(f'# {symbol} is not set') or line.startswith(f'{symbol}=') for line in output):
+                  output.append(f'# {symbol} is not set')
+
+          path.write_text('\n'.join(output) + '\n', encoding='utf-8')
+          print('已显式关闭以下 Honk 配置项：')
+          for symbol in sorted(disabled | {
+              'CONFIG_DAEU_WITH_HONK',
+              'CONFIG_PACKAGE_honk',
+              'CONFIG_PACKAGE_luci-app-honk',
+              'CONFIG_PACKAGE_luci-i18n-honk-zh-cn',
+          }):
+              print(f'  - {symbol}')
+          print('DAE 核心：保持启用')
+          print('ccache：请求启用')
+          PYCONFIG
+
+          # 只运行一次 defconfig。是否失败以 make 的真实退出状态为准；
+          # 不再用 grep 把未选中软件包的递归依赖提示误判为致命错误。
+          echo '正在解析固件配置（make defconfig）……'
+          if ! RECURSIVE_DEP_IS_ERROR=0 make defconfig > logs/make-defconfig.log 2>&1; then
+            echo '错误：make defconfig 执行失败，以下为完整日志：' >&2
+            cat logs/make-defconfig.log >&2
+            exit 1
+          fi
+
+          if [[ ! -s .config ]] || ! grep -q '^CONFIG_HAVE_DOT_CONFIG=y$' .config; then
+            echo '错误：make defconfig 未生成有效的 .config。' >&2
+            cat logs/make-defconfig.log >&2
+            exit 1
+          fi
+
+          # OpenWrt Kconfig 默认将递归依赖作为非致命警告。
+          # 未选中的 feed 软件包也会参与 Kconfig 元数据生成，因此仅记录提示，不因此终止构建。
+          RECURSIVE_REPORT="$(grep -nF 'recursive dependency detected' logs/make-defconfig.log || true)"
+          RECURSIVE_COUNT=0
+          if [[ -n "$RECURSIVE_REPORT" ]]; then
+            RECURSIVE_COUNT="$(printf '%s\n' "$RECURSIVE_REPORT" | grep -c . || true)"
+          fi
+          if [[ "$RECURSIVE_COUNT" -gt 0 ]]; then
+            echo "提示：检测到 ${RECURSIVE_COUNT} 条 Kconfig 递归依赖提示；make defconfig 已成功完成，继续构建。"
+            {
+              echo '### Kconfig 递归依赖提示（非致命）'
+              echo
+              echo "检测到 **${RECURSIVE_COUNT}** 条提示。OpenWrt 默认不会仅因递归依赖提示而终止配置；其中可能涉及未选入本次固件的软件包。"
+              echo '是否构成实际构建问题，以最终配置和本次实际编译的组件为准。'
+              echo
+              echo '```text'
+              printf '%s\n' "$RECURSIVE_REPORT" | head -n 40
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '未检测到 Kconfig 递归依赖提示。'
+          fi
+
+          # 检查最终配置：任何 Honk 选项都不得启用。
+          if grep -Ei '^CONFIG_[A-Za-z0-9_.-]*honk[A-Za-z0-9_.-]*=(y|m)$' .config; then
+            echo '错误：最终配置仍启用了 Honk 相关选项，拒绝继续编译。' >&2
+            exit 1
+          fi
+
+          grep -q '^CONFIG_PACKAGE_luci-app-daeuniverse=y$' .config || {
+            echo '错误：luci-app-daeuniverse 未保留在最终配置中。' >&2
+            exit 1
+          }
+          grep -q '^CONFIG_DAEU_WITH_DAE=y$' .config || {
+            echo '错误：DAE 核心未在最终配置中启用。' >&2
+            exit 1
+          }
+
+          # FlowCone 若在输入配置中选择，则最终配置也必须保留；不检查未选择组件的依赖。
+          if grep -Eq '^CONFIG_PACKAGE_luci-app-flowcone=(y|m)$' logs/config.input; then
+            grep -Eq '^CONFIG_PACKAGE_luci-app-flowcone=(y|m)$' .config || {
+              echo '错误：输入配置选择了 FlowCone，但 Kconfig 未能保留该组件。' >&2
+              exit 1
+            }
+          fi
+
+          grep -q '^CONFIG_CCACHE=y$' .config || {
+            echo '错误：当前源码树未能启用 CONFIG_CCACHE。' >&2
+            exit 1
+          }
+
+          # 汇总输入配置中已选择、但经 Kconfig 解析后被取消的包；仅报告，不扩大为全局失败条件。
+          python3 - <<'PYDIFF' >> "$GITHUB_STEP_SUMMARY"
+          import re
+          from pathlib import Path
+
+          def selected(path):
+              result = {}
+              for line in Path(path).read_text(encoding='utf-8', errors='replace').splitlines():
+                  m = re.match(r'^(CONFIG_PACKAGE_[A-Za-z0-9_.+-]+)=(y|m)$', line)
+                  if m:
+                      result[m.group(1)] = m.group(2)
+              return result
+
+          before = selected('logs/config.input')
+          after = selected('.config')
+          dropped = sorted(set(before) - set(after))
+          print('### 软件包配置变更')
+          if dropped:
+              print(f'输入配置中有 **{len(dropped)}** 个已选择的软件包未出现在最终配置中。此项仅供核查，不会因未选择组件的依赖提示而终止构建：')
+              for item in dropped[:80]:
+                  print(f'- `{item}`')
+              if len(dropped) > 80:
+                  print(f'- ……另有 {len(dropped) - 80} 项未展开。')
+          else:
+              print('输入配置中已选择的软件包均保留。')
+          PYDIFF
+
+          cp .config logs/config.build
+          echo 'config_ok=true' >> "$GITHUB_OUTPUT"
+          {
+            echo '## 固件配置检查结果'
+            echo '- Kconfig：`make defconfig` 成功'
+            echo '- Honk 核心：已禁用'
+            echo '- DAE 核心：已启用'
+            echo '- FlowCone：按输入配置保留'
+            echo '- 未选中组件的递归依赖提示：只记录，不作为失败条件'
+            echo '- ccache：已启用'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 下载软件包源码
+        id: download
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          JOBS="$(nproc)"
+          echo "正在使用 ${JOBS} 个并行任务下载软件包源码……"
+          if ! make download -j"$JOBS" V=s 2>&1 | tee logs/download.log; then
+            echo '软件包源码下载失败；以下文件可能不完整：' >&2
+            find dl -type f -size -1k -print -exec ls -lh {} \; || true
+            exit 1
+          fi
+          find -L dl -type f -size -1k -print -delete || true
+          echo 'download_ok=true' >> "$GITHUB_OUTPUT"
+
+      - name: 修复 FlowCone Rust 链接器与 ccache 兼容性
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          FLOWCONE_MAKEFILE="package/deng/luci-app-flowcone/openwrt/flowcone/Makefile"
+
+          if [[ ! -f "$FLOWCONE_MAKEFILE" ]]; then
+            echo '提示：当前配置没有安装 FlowCone，跳过专用 Rust 链接器修复。'
+            exit 0
+          fi
+
+          # OpenWrt 开启 CONFIG_CCACHE 后，TARGET_CC 会变成：
+          #   ccache x86_64-openwrt-linux-musl-gcc
+          # Cargo 的 linker 字段只接受一个可执行文件路径，不能接受带空格的命令行。
+          # OpenWrt 在 rules.mk 中保留并导出 TARGET_CC_NOCACHE，供 Rust linker 使用。
+          if ! grep -Eq '^[[:space:]]*export[[:space:]]+TARGET_CC_NOCACHE' rules.mk; then
+            echo '错误：当前 OpenWrt rules.mk 未导出 TARGET_CC_NOCACHE，无法安全修复 FlowCone linker。' >&2
+            exit 1
+          fi
+
+          python3 - "$FLOWCONE_MAKEFILE" <<'PYPATCH'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          text = path.read_text(encoding='utf-8')
+          old = 'export CARGO_TARGET_$(RUST_TARGET_UPPER)_LINKER="$(TARGET_CC)";'
+          new = 'export CARGO_TARGET_$(RUST_TARGET_UPPER)_LINKER="$(TARGET_CC_NOCACHE)";'
+          old_count = text.count(old)
+
+          if old_count == 1:
+              text = text.replace(old, new, 1)
+              path.write_text(text, encoding='utf-8')
+              print('已将 FlowCone Cargo linker 改为 TARGET_CC_NOCACHE。')
+          elif old_count == 0 and new in text:
+              print('FlowCone Cargo linker 已经使用 TARGET_CC_NOCACHE，无需重复修改。')
+          else:
+              raise SystemExit(
+                  f'错误：FlowCone Makefile 中预期找到 1 条旧 linker 配置，实际找到 {old_count} 条。'
+                  '上游 Makefile 可能已变化，请检查后再更新补丁。'
+              )
+          PYPATCH
+
+          grep -nE 'CARGO_TARGET_.*_LINKER|CC_\$\(RUST_TARGET_UPPER\)' "$FLOWCONE_MAKEFILE"
+          if grep -Fq 'CARGO_TARGET_$(RUST_TARGET_UPPER)_LINKER="$(TARGET_CC)"' "$FLOWCONE_MAKEFILE"; then
+            echo '错误：FlowCone Cargo linker 仍然引用带 ccache 前缀的 TARGET_CC。' >&2
+            exit 1
+          fi
+          echo '修复完成：Rust 最终链接直接调用交叉 GCC；C/C++ 编译仍可使用 ccache。'
+          {
+            echo '### FlowCone Rust / ccache 兼容性'
+            echo '- Cargo linker：使用 `TARGET_CC_NOCACHE`（不含空格的真实交叉编译器路径）'
+            echo '- C/C++ 编译器：继续使用 `TARGET_CC`，保留 ccache 加速'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 编译固件
+        id: compile
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          JOBS="$(nproc)"
+          echo "开始并行编译：make -j${JOBS}"
+
+          if make -j"$JOBS" 2>&1 | tee logs/build-parallel.log; then
+            echo '并行编译成功。'
+          else
+            echo '并行编译失败，正在以详细单线程模式重试一次。' >&2
+            if ! make -j1 V=s 2>&1 | tee logs/build-serial.log; then
+              echo '单线程重试仍然失败。' >&2
+              exit 1
+            fi
+          fi
+
+          # 二次保护：防止软件源脚本绕过 Kconfig，直接调用 Honk eBPF 编译。
+          if grep -E 'honk-ebpf|honk-src/crates/honk-ebpf' logs/build-parallel.log logs/build-serial.log 2>/dev/null; then
+            echo '检测到 Honk 编译行为，尽管配置已禁用 Honk；拒绝发布。' >&2
+            exit 1
+          fi
+
+          ccache -s 2>&1 | tee logs/ccache-stats.log || true
+          {
+            echo '## 编译器缓存统计'
+            echo '```text'
+            ccache -s 2>&1 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo 'compile_ok=true' >> "$GITHUB_OUTPUT"
+
+      - name: 收集固件与构建信息
+        id: package
+        if: steps.compile.outputs.compile_ok == 'true'
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t TARGET_DIRS < <(find bin/targets -mindepth 2 -maxdepth 2 -type d -print | sort)
+          if [[ "${#TARGET_DIRS[@]}" -ne 1 ]]; then
+            printf '预期只有一个目标输出目录，实际找到 %s 个：\n' "${#TARGET_DIRS[@]}" >&2
+            printf '  %s\n' "${TARGET_DIRS[@]}" >&2
+            exit 1
+          fi
+
+          TARGET_DIR="${TARGET_DIRS[0]}"
+          rm -rf "$TARGET_DIR/packages"
+          find "$TARGET_DIR" -maxdepth 1 -type f \
+            \( -name '*-kernel.bin' -o -name '*-rootfs.img' -o -name '*-rootfs.img.gz' \) \
+            -delete
+
+          install -m 0644 .config "$TARGET_DIR/config.build"
+          BUILD_TIME="$(date '+%Y-%m-%d %H:%M:%S %Z')"
+          SOURCE_COMMIT="$(git -C /mnt/workdir/openwrt rev-parse HEAD)"
+          SOURCE_SHORT="${SOURCE_COMMIT:0:12}"
+          TARGET_BOARD="$(sed -n 's/^CONFIG_TARGET_BOARD="\([^"]*\)"/\1/p' .config | head -n1)"
+          TARGET_SUBTARGET="$(sed -n 's/^CONFIG_TARGET_SUBTARGET="\([^"]*\)"/\1/p' .config | head -n1)"
+          TARGET_PROFILE="$(sed -n 's/^CONFIG_TARGET_PROFILE="\([^"]*\)"/\1/p' .config | head -n1)"
+
+          cat > "$TARGET_DIR/BUILD_INFO.md" <<EOF
+          # ImmortalWrt x86_64 固件
+
+          | 项目 | 内容 |
+          |---|---|
+          | 构建时间 | ${BUILD_TIME} |
+          | 源码仓库 | ${REPO_URL} |
+          | 分支 | ${REPO_BRANCH} |
+          | 提交 | ${SOURCE_COMMIT} |
+          | 目标平台 | ${TARGET_BOARD}/${TARGET_SUBTARGET} |
+          | 设备配置 | ${TARGET_PROFILE:-未指定} |
+          | Go 版本 | $(go version) |
+          | Rust 版本 | $(rustc --version) |
+          | Cargo 版本 | $(cargo --version) |
+          | Clang 版本 | $(clang --version | head -n1) |
+          | Honk 核心 | 已禁用；保留 DAE 和 FlowCone |
+          | 构建环境 | ubuntu-24.04 |
+
+          最终 OpenWrt 配置见 \`config.build\`。
+          发布文件的 SHA-256 校验值见 \`SHA256SUMS\`。
+          OpenWrt 原始校验清单（如存在）见 \`openwrt-sha256sums\`。
+          EOF
+
+          # OpenWrt 原始清单名为 sha256sums；本流程另生成 SHA256SUMS。
+          # 避免两个 Release 资产仅大小写不同，降低 GitHub 名称规范化冲突风险。
+          if [[ -f "$TARGET_DIR/sha256sums" ]]; then
+            if [[ -e "$TARGET_DIR/openwrt-sha256sums" ]]; then
+              echo '::error::目标文件 openwrt-sha256sums 已存在，拒绝覆盖。'
+              exit 1
+            fi
+            mv "$TARGET_DIR/sha256sums" "$TARGET_DIR/openwrt-sha256sums"
+            echo '已将 OpenWrt 原始校验清单重命名为 openwrt-sha256sums。'
+          fi
+
+          (cd "$TARGET_DIR" && find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%f\0' \
+            | sort -z | xargs -0r sha256sum > SHA256SUMS)
+
+          # 上传前检查资产文件名（忽略大小写）必须唯一。
+          declare -A RELEASE_ASSET_NAMES=()
+          while IFS= read -r -d '' asset_path; do
+            asset_name="${asset_path##*/}"
+            asset_key="${asset_name,,}"
+            if [[ -n "${RELEASE_ASSET_NAMES[$asset_key]+x}" ]]; then
+              printf 'Release 资产文件名冲突：%s 与 %s（忽略大小写后相同）\n' \
+                "${RELEASE_ASSET_NAMES[$asset_key]}" "$asset_name" >&2
+              exit 1
+            fi
+            RELEASE_ASSET_NAMES[$asset_key]="$asset_name"
+          done < <(find "$TARGET_DIR" -maxdepth 1 -type f -print0)
+
+          echo "target_dir=$TARGET_DIR" >> "$GITHUB_OUTPUT"
+          echo "build_time=$BUILD_TIME" >> "$GITHUB_OUTPUT"
+          echo "source_commit=$SOURCE_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "source_short=$SOURCE_SHORT" >> "$GITHUB_OUTPUT"
+          echo "target_board=$TARGET_BOARD" >> "$GITHUB_OUTPUT"
+          echo "target_subtarget=$TARGET_SUBTARGET" >> "$GITHUB_OUTPUT"
+          echo "target_profile=$TARGET_PROFILE" >> "$GITHUB_OUTPUT"
+
+          {
+            echo '## 固件输出信息'
+            echo "- 固件目录：\`${TARGET_DIR}\`"
+            echo "- 源码提交：\`${SOURCE_SHORT}\`"
+            echo "- 设备配置：\`${TARGET_PROFILE:-未指定}\`"
+            echo '- Honk 核心：已禁用；保留 DAE 和 FlowCone'
+            echo '- 校验文件：`SHA256SUMS`'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传固件构建产物
+        if: steps.package.outputs.target_dir != '' && env.UPLOAD_FIRMWARE == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ImmortalWrt_x86_64_固件_${{ steps.package.outputs.source_short }}
+          path: |
+            /mnt/workdir/openwrt/${{ steps.package.outputs.target_dir }}/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: 生成 Release 信息
+        id: release_meta
+        if: steps.package.outputs.target_dir != '' && env.UPLOAD_RELEASE == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="immortalwrt-x86_64-$(date '+%Y%m%d-%H%M')-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          RELEASE_NAME="ImmortalWrt x86_64 固件 · $(date '+%Y-%m-%d %H:%M %Z')"
+
+          cat > "$GITHUB_WORKSPACE/release-notes.md" <<EOF
+          ## ImmortalWrt x86_64 固件
+
+          | 项目 | 详情 |
+          |---|---|
+          | 构建时间 | ${{ steps.package.outputs.build_time }} |
+          | 源码分支 | \`${REPO_BRANCH}\` |
+          | 源码提交 | \`${{ steps.package.outputs.source_commit }}\` |
+          | 目标平台 | \`${{ steps.package.outputs.target_board }}/${{ steps.package.outputs.target_subtarget }}\` |
+          | 设备配置 | \`${{ steps.package.outputs.target_profile }}\` |
+          | Honk 核心 | 已禁用；保留 DAE 和 FlowCone |
+          | 构建配置 | \`config.build\` |
+          | 校验文件 | \`SHA256SUMS\` |
+          | OpenWrt 原始校验清单 | \`openwrt-sha256sums\`（如存在） |
+
+          ### 构建说明
+          - 本次固件基于 ImmortalWrt \`${REPO_BRANCH}\` 分支及上方记录的提交构建。
+          - Honk 已通过 \`DAEU_WITH_HONK\` 选项关闭，DAE 核心保持启用；不再进入独立的 nightly Rust / eBPF LLVM / bpf-linker 构建流程。
+          - 刷写前请使用随附的 SHA-256 校验文件检查下载完整性。
+          EOF
+
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "name=$RELEASE_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: 发布 GitHub Release
+        id: publish_release
+        if: steps.release_meta.outputs.tag != '' && steps.package.outputs.target_dir != ''
+        uses: softprops/action-gh-release@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: ${{ steps.release_meta.outputs.name }}
+          body_path: release-notes.md
+          files: /mnt/workdir/openwrt/${{ steps.package.outputs.target_dir }}/*
+          fail_on_unmatched_files: true
+          # 每次运行使用独立 Tag；顺序上传以避免并发资产元数据更新产生竞态。
+          preserve_order: true
+          # 新 Tag 不应存在旧附件；不删除已有资产，避免不必要的 DELETE / PATCH。
+          overwrite_files: false
+          draft: false
+          prerelease: false
+          make_latest: true
+          generate_release_notes: false
+
+      - name: 验证 GitHub Release 附件
+        if: steps.publish_release.outcome == 'success' && steps.package.outputs.target_dir != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
+          TARGET_DIR: /mnt/workdir/openwrt/${{ steps.package.outputs.target_dir }}
+        run: |
+          set -euo pipefail
+          echo '正在从 GitHub API 检查 Release 附件……'
+          RELEASE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}")"
+          EXPECTED=0
+          while IFS= read -r -d '' local_file; do
+            asset_name="${local_file##*/}"
+            local_size="$(stat -c '%s' "$local_file")"
+            remote_size="$(jq -r --arg name "$asset_name" '.assets[] | select(.name == $name) | .size' <<< "$RELEASE_JSON" | head -n1)"
+            if [[ -z "$remote_size" || "$remote_size" == 'null' ]]; then
+              echo "::error::Release 缺少附件：${asset_name}"
+              exit 1
+            fi
+            if [[ "$remote_size" != "$local_size" ]]; then
+              echo "::error::附件大小不一致：${asset_name}（本地 ${local_size}，远端 ${remote_size}）"
+              exit 1
+            fi
+            printf '✓ %s（%s 字节）\n' "$asset_name" "$local_size"
+            EXPECTED=$((EXPECTED + 1))
+          done < <(find "$TARGET_DIR" -maxdepth 1 -type f -print0)
+
+          if [[ "$EXPECTED" -eq 0 ]]; then
+            echo '::error::没有找到待验证的 Release 附件。'
+            exit 1
+          fi
+          {
+            echo '## Release 附件验证'
+            echo "- Tag：\`${RELEASE_TAG}\`"
+            echo "- 验证通过：${EXPECTED} 个附件"
+            echo '- 检查项目：远端附件存在且文件大小与本地一致。'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传构建诊断日志
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: 构建诊断日志_${{ github.run_number }}
+          path: |
+            /mnt/workdir/openwrt/logs/*.log
+            /mnt/workdir/openwrt/logs/config.build
+            /mnt/workdir/openwrt/logs/config.input
+            /mnt/workdir/openwrt/.config
+            /mnt/workdir/openwrt/tmp/.config-package.in
+          if-no-files-found: ignore
+          compression-level: 6
+          retention-days: 14
+
+      - name: 清理过期的工作流运行记录
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 不删除 Release 及其附件；仓库中可能还存在手动发布或其他工作流创建的版本。
+          
+          echo '正在清理过期的已完成工作流记录……'
+          CUTOFF="$(date -u -d "${WORKFLOW_RETENTION_DAYS} days ago" '+%Y-%m-%dT%H:%M:%SZ')"
+          mapfile -t OLD_RUNS < <(
+            gh run list --workflow "$GITHUB_WORKFLOW" --limit 100 \
+              --json databaseId,createdAt,status \
+              | jq -r --arg current "$GITHUB_RUN_ID" --arg cutoff "$CUTOFF" \
+                  --argjson keep "$KEEP_WORKFLOW_RUNS" '
+                    sort_by(.createdAt) | reverse | .[$keep:]
+                    | .[]
+                    | select((.databaseId | tostring) != $current)
+                    | select(.status == "completed" and .createdAt < $cutoff)
+                    | .databaseId'
+          )
+          for run_id in "${OLD_RUNS[@]}"; do
+            echo "正在删除旧工作流记录：$run_id"
+            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
+          done
+
+      - name: 构建结果汇总
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '## 构建结果'
+            echo '| 阶段 | 结果 |'
+            echo '|---|---|'
+            echo '| 配置解析 | ${{ steps.config.outcome || '未运行' }} |'
+            echo '| 源码下载 | ${{ steps.download.outcome || '未运行' }} |'
+            echo '| 固件编译 | ${{ steps.compile.outcome || '未运行' }} |'
+            echo '| 固件收集 | ${{ steps.package.outcome || '未运行' }} |'
+            echo '| Honk 核心 | 已禁用；保留 DAE 和 FlowCone |'
+            echo
+            echo "工作流运行记录：[ #${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+          } >> "$GITHUB_STEP_SUMMARY"
