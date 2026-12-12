@@ -1,0 +1,600 @@
+# ImmortalWrt x86_64 firmware build
+# Build cache: source downloads + ccache + Go/Rust dependencies. Honk is disabled; DAE/FlowCone remain.
+
+name: Build ImmortalWrt x86_64
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 16 4,9,14,19,24,28,31 * *'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  REPO_URL: https://github.com/immortalwrt/immortalwrt
+  REPO_BRANCH: master
+  FEEDS_CONF: feeds.conf.default
+  CONFIG_FILE: .config-imm-x86
+  DIY_P1_SH: diy-part1.sh
+  DIY_P2_SH: diy-imm-x86.sh
+  UPLOAD_FIRMWARE: 'true'
+  UPLOAD_RELEASE: 'true'
+  TZ: Asia/Shanghai
+  GOTOOLCHAIN: auto
+  CCACHE_DIR: /mnt/workdir/openwrt/.ccache
+  CCACHE_MAXSIZE: 5G
+  CCACHE_COMPRESS: 'true'
+  CCACHE_COMPRESSLEVEL: '6'
+  KEEP_WORKFLOW_RUNS: '3'
+  WORKFLOW_RETENTION_DAYS: '1'
+
+jobs:
+  build:
+    name: Build firmware · x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Prepare build mount
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt/workdir
+          sudo chown "$USER:$(id -gn)" /mnt/workdir
+
+      - name: Expand available disk space
+        uses: easimon/maximize-build-space@v8
+        with:
+          root-reserve-mb: 2048
+          swap-size-mb: 4096
+          build-mount-path: /mnt/workdir
+          overprovision-lvm: 'true'
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+
+      - name: Checkout build scripts and configuration
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Show runner information
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '## Runner' >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          printf 'CPU: '; nproc
+          lscpu | grep -E 'Model name|CPU\(s\)|Thread|Core|Socket' | head -n 8
+          printf '\nMemory:\n'
+          free -h
+          printf '\nDisk:\n'
+          df -hT
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install host build dependencies
+        shell: bash
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl \
+            device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gh jq libgnutls28-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm \
+            llvm-dev libclang-dev lrzsz mkisofs msmtp nano ninja-build \
+            7zip patch pkgconf python3 python3-pip python3-ply \
+            python3-docutils python3-pyelftools qemu-utils re2c rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip \
+            vim wget xmlto xxd zlib1g-dev zstd file
+
+      - name: Install Go toolchain
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.x'
+          cache: false
+
+      - name: Install stable Rust toolchain for FlowCone
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+
+      - name: Clone ImmortalWrt source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --single-branch --branch "$REPO_BRANCH" \
+            "$REPO_URL" /mnt/workdir/openwrt
+          ln -sfn /mnt/workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
+          mkdir -p /mnt/workdir/openwrt/dl /mnt/workdir/openwrt/.ccache \
+            /mnt/workdir/openwrt/logs
+
+      - name: Restore download and compiler caches
+        uses: actions/cache@v5
+        with:
+          path: |
+            /mnt/workdir/openwrt/dl
+            /mnt/workdir/openwrt/.ccache
+          key: ${{ runner.os }}-immortalwrt-${{ env.REPO_BRANCH }}-${{ hashFiles('feeds.conf.default', '.config-imm-x86', 'diy-part1.sh', 'diy-imm-x86.sh') }}
+          restore-keys: |
+            ${{ runner.os }}-immortalwrt-${{ env.REPO_BRANCH }}-
+
+      - name: Prepare Go and Cargo cache directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cache/go-build" "$HOME/go/pkg/mod" \
+            "$HOME/.cargo/registry" "$HOME/.cargo/git"
+
+      - name: Restore Go and Rust dependency caches
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-go-1.26-rust-stable-${{ hashFiles('diy-imm-x86.sh') }}
+          restore-keys: |
+            ${{ runner.os }}-go-1.26-rust-stable-
+
+      - name: Configure custom feeds
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "$GITHUB_WORKSPACE/$FEEDS_CONF" ]]; then
+            install -m 0644 "$GITHUB_WORKSPACE/$FEEDS_CONF" feeds.conf.default
+          fi
+          if [[ ! -f "$GITHUB_WORKSPACE/$DIY_P1_SH" ]]; then
+            echo "Missing required script: $DIY_P1_SH" >&2
+            exit 1
+          fi
+          bash "$GITHUB_WORKSPACE/$DIY_P1_SH"
+
+      - name: Update feeds
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a 2>&1 | tee logs/feeds-update.log
+
+      - name: Install feeds
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/feeds install -a 2>&1 | tee logs/feeds-install.log
+
+      - name: Load custom files and firmware configuration
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -d "$GITHUB_WORKSPACE/files" ]]; then
+            mkdir -p files
+            rsync -a "$GITHUB_WORKSPACE/files/" files/
+          fi
+          if [[ ! -f "$GITHUB_WORKSPACE/$CONFIG_FILE" ]]; then
+            echo "Missing required configuration: $CONFIG_FILE" >&2
+            exit 1
+          fi
+          if [[ ! -f "$GITHUB_WORKSPACE/$DIY_P2_SH" ]]; then
+            echo "Missing required script: $DIY_P2_SH" >&2
+            exit 1
+          fi
+          install -m 0644 "$GITHUB_WORKSPACE/$CONFIG_FILE" .config
+          bash "$GITHUB_WORKSPACE/$DIY_P2_SH"
+
+      - name: Remove standalone Honk package source
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The DIY feed also clones a standalone luci-app-honk source tree.
+          # The combined daeuniverse app is kept and configured for DAE only.
+          if [[ -d package/deng/luci-app-honk ]]; then
+            rm -rf package/deng/luci-app-honk
+            echo 'Removed standalone package/deng/luci-app-honk.'
+          fi
+
+      - name: Resolve configuration and disable Honk
+        id: config
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if ! make defconfig > logs/make-defconfig.log 2>&1; then
+            cat logs/make-defconfig.log
+            echo 'make defconfig failed.' >&2
+            exit 1
+          fi
+
+          if grep -Ein 'recursive dependency detected|(^|[[:space:]])error:' \
+            logs/make-defconfig.log tmp/.config-package.in 2>/dev/null; then
+            echo 'Kconfig reported a recursive dependency or error.' >&2
+            exit 1
+          fi
+
+          # This feed makes HONK optional at the LuCI package level. Verify that
+          # the expected switch exists before touching the configuration; if the
+          # upstream feed changes its interface, fail closed instead of building
+          # Honk accidentally.
+          DAEU_PACKAGE_DIR="package/deng/luci-app-daeuniverse"
+          if [[ ! -d "$DAEU_PACKAGE_DIR" ]] || \
+             ! grep -qE 'config[[:space:]]+DAEU_WITH_HONK' "$DAEU_PACKAGE_DIR/Makefile" || \
+             ! grep -qE 'config[[:space:]]+DAEU_WITH_DAE' "$DAEU_PACKAGE_DIR/Makefile"; then
+            echo 'Cannot locate the luci-app-daeuniverse DAEU_WITH_HONK Kconfig switch.' >&2
+            echo 'The feed layout may have changed; refusing to risk an Honk build.' >&2
+            exit 1
+          fi
+
+          python3 - <<'PYCONFIG'
+          from pathlib import Path
+          import re
+
+          path = Path('.config')
+          original = path.read_text(encoding='utf-8').splitlines()
+          output = []
+          disabled = set()
+          dae_seen = False
+          ccache_seen = False
+
+          for line in original:
+              match = re.match(r'^(CONFIG_[A-Za-z0-9_.-]+)=(.*)$', line)
+              if match:
+                  symbol, value = match.groups()
+                  if 'honk' in symbol.lower():
+                      disabled.add(symbol)
+                      output.append(f'# {symbol} is not set')
+                      continue
+                  if symbol == 'CONFIG_DAEU_WITH_DAE':
+                      output.append('CONFIG_DAEU_WITH_DAE=y')
+                      dae_seen = True
+                      continue
+                  if symbol == 'CONFIG_CCACHE':
+                      output.append('CONFIG_CCACHE=y')
+                      ccache_seen = True
+                      continue
+              if line == '# CONFIG_DAEU_WITH_DAE is not set':
+                  output.append('CONFIG_DAEU_WITH_DAE=y')
+                  dae_seen = True
+              elif line == '# CONFIG_CCACHE is not set':
+                  output.append('CONFIG_CCACHE=y')
+                  ccache_seen = True
+              else:
+                  output.append(line)
+
+          # HONK is disabled explicitly even when its default-y symbol was not
+          # present in the imported config. Keep the DAE backend and ccache.
+          if not any('CONFIG_DAEU_WITH_HONK' in line for line in output):
+              output.append('# CONFIG_DAEU_WITH_HONK is not set')
+          if not dae_seen:
+              output.append('CONFIG_DAEU_WITH_DAE=y')
+          if not ccache_seen:
+              output.append('CONFIG_CCACHE=y')
+
+          # Also deselect any standalone Honk package / translation symbols.
+          for symbol in (
+              'CONFIG_PACKAGE_honk',
+              'CONFIG_PACKAGE_luci-app-honk',
+              'CONFIG_PACKAGE_luci-i18n-honk-zh-cn',
+          ):
+              if not any(line.startswith(f'# {symbol} is not set') or line.startswith(f'{symbol}=') for line in output):
+                  output.append(f'# {symbol} is not set')
+
+          path.write_text('\n'.join(output) + '\n', encoding='utf-8')
+          print('Honk-related Kconfig symbols explicitly disabled:')
+          for symbol in sorted(disabled | {
+              'CONFIG_DAEU_WITH_HONK',
+              'CONFIG_PACKAGE_honk',
+              'CONFIG_PACKAGE_luci-app-honk',
+              'CONFIG_PACKAGE_luci-i18n-honk-zh-cn',
+          }):
+              print(f'  - {symbol}')
+          print('DAE backend: explicitly enabled')
+          print('ccache: requested')
+          PYCONFIG
+
+          # Re-run Kconfig so conditional package dependencies are recalculated:
+          # luci-app-daeuniverse should depend on dae only, not on honk.
+          if ! make defconfig > logs/make-defconfig-honk-disabled.log 2>&1; then
+            cat logs/make-defconfig-honk-disabled.log
+            echo 'make defconfig failed after disabling Honk.' >&2
+            exit 1
+          fi
+
+          if grep -Ein 'recursive dependency detected|(^|[[:space:]])error:' \
+            logs/make-defconfig-honk-disabled.log tmp/.config-package.in 2>/dev/null; then
+            echo 'Kconfig reported an error after disabling Honk.' >&2
+            exit 1
+          fi
+
+          if grep -Ei '^CONFIG_[A-Za-z0-9_.-]*honk[A-Za-z0-9_.-]*=' .config; then
+            echo 'A Honk Kconfig symbol remains enabled; refusing to build.' >&2
+            exit 1
+          fi
+          grep -q '^CONFIG_PACKAGE_luci-app-daeuniverse=y$' .config || {
+            echo 'luci-app-daeuniverse was unexpectedly deselected.' >&2
+            exit 1
+          }
+          grep -q '^CONFIG_DAEU_WITH_DAE=y$' .config || {
+            echo 'The DAE backend is not enabled after Kconfig resolution.' >&2
+            exit 1
+          }
+          if grep -q '^CONFIG_PACKAGE_luci-app-flowcone=y$' "$GITHUB_WORKSPACE/$CONFIG_FILE"; then
+            grep -q '^CONFIG_PACKAGE_luci-app-flowcone=y$' .config || {
+              echo 'FlowCone was selected in the input config but was dropped by Kconfig.' >&2
+              exit 1
+            }
+          fi
+          grep -q '^CONFIG_CCACHE=y$' .config || {
+            echo 'The OpenWrt tree does not expose a usable CONFIG_CCACHE option.' >&2
+            exit 1
+          }
+
+          cp .config logs/config.build
+          echo 'config_ok=true' >> "$GITHUB_OUTPUT"
+          {
+            echo '## Firmware configuration'
+            echo '- Kconfig: passed'
+            echo '- Honk core: disabled (DAE and FlowCone retained)'
+            echo '- ccache: enabled'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download package sources
+        id: download
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          JOBS="$(nproc)"
+          echo "Downloading package sources with ${JOBS} workers..."
+          if ! make download -j"$JOBS" V=s 2>&1 | tee logs/download.log; then
+            echo 'Package download failed; incomplete files:' >&2
+            find dl -type f -size -1k -print -exec ls -lh {} \; || true
+            exit 1
+          fi
+          find -L dl -type f -size -1k -print -delete || true
+          echo 'download_ok=true' >> "$GITHUB_OUTPUT"
+
+      - name: Compile firmware
+        id: compile
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          JOBS="$(nproc)"
+          echo "Starting parallel build: make -j${JOBS}"
+
+          if make -j"$JOBS" 2>&1 | tee logs/build-parallel.log; then
+            echo 'Parallel build completed successfully.'
+          else
+            echo 'Parallel build failed; retrying once in verbose single-thread mode.' >&2
+            if ! make -j1 V=s 2>&1 | tee logs/build-serial.log; then
+              echo 'Serial retry also failed.' >&2
+              exit 1
+            fi
+          fi
+
+          # A second guard catches builds where a feed script bypasses Kconfig
+          # and invokes the Honk eBPF build directly.
+          if grep -E 'honk-ebpf|honk-src/crates/honk-ebpf' logs/build-parallel.log logs/build-serial.log 2>/dev/null; then
+            echo 'Honk compilation was detected despite the Kconfig exclusion.' >&2
+            exit 1
+          fi
+
+          ccache -s 2>&1 | tee logs/ccache-stats.log || true
+          {
+            echo '## Compiler cache statistics'
+            echo '```text'
+            ccache -s 2>&1 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo 'compile_ok=true' >> "$GITHUB_OUTPUT"
+
+      - name: Collect firmware and build metadata
+        id: package
+        if: steps.compile.outputs.compile_ok == 'true'
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t TARGET_DIRS < <(find bin/targets -mindepth 2 -maxdepth 2 -type d -print | sort)
+          if [[ "${#TARGET_DIRS[@]}" -ne 1 ]]; then
+            printf 'Expected exactly one target output directory, found %s:\n' "${#TARGET_DIRS[@]}" >&2
+            printf '  %s\n' "${TARGET_DIRS[@]}" >&2
+            exit 1
+          fi
+
+          TARGET_DIR="${TARGET_DIRS[0]}"
+          rm -rf "$TARGET_DIR/packages"
+          find "$TARGET_DIR" -maxdepth 1 -type f \
+            \( -name '*-kernel.bin' -o -name '*-rootfs.img' -o -name '*-rootfs.img.gz' \) \
+            -delete
+
+          install -m 0644 .config "$TARGET_DIR/config.build"
+          BUILD_TIME="$(date '+%Y-%m-%d %H:%M:%S %Z')"
+          SOURCE_COMMIT="$(git -C /mnt/workdir/openwrt rev-parse HEAD)"
+          SOURCE_SHORT="${SOURCE_COMMIT:0:12}"
+          TARGET_BOARD="$(sed -n 's/^CONFIG_TARGET_BOARD="\([^"]*\)"/\1/p' .config | head -n1)"
+          TARGET_SUBTARGET="$(sed -n 's/^CONFIG_TARGET_SUBTARGET="\([^"]*\)"/\1/p' .config | head -n1)"
+          TARGET_PROFILE="$(sed -n 's/^CONFIG_TARGET_PROFILE="\([^"]*\)"/\1/p' .config | head -n1)"
+
+          cat > "$TARGET_DIR/BUILD_INFO.md" <<EOF
+          # ImmortalWrt x86_64 firmware
+
+          | Item | Value |
+          |---|---|
+          | Build time | ${BUILD_TIME} |
+          | Source | ${REPO_URL} |
+          | Branch | ${REPO_BRANCH} |
+          | Commit | ${SOURCE_COMMIT} |
+          | Target | ${TARGET_BOARD}/${TARGET_SUBTARGET} |
+          | Profile | ${TARGET_PROFILE:-not specified} |
+          | Go | $(go version) |
+          | Rust | $(rustc --version) |
+          | Cargo | $(cargo --version) |
+          | Clang | $(clang --version | head -n1) |
+          | Honk core | Disabled; DAE and FlowCone retained |
+          | Build runner | ubuntu-24.04 |
+
+          The resolved OpenWrt configuration is included as `config.build`.
+          SHA-256 checksums for the published files are included as `SHA256SUMS`.
+          EOF
+
+          (cd "$TARGET_DIR" && find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%f\0' \
+            | sort -z | xargs -0r sha256sum > SHA256SUMS)
+
+          echo "target_dir=$TARGET_DIR" >> "$GITHUB_OUTPUT"
+          echo "build_time=$BUILD_TIME" >> "$GITHUB_OUTPUT"
+          echo "source_commit=$SOURCE_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "source_short=$SOURCE_SHORT" >> "$GITHUB_OUTPUT"
+          echo "target_board=$TARGET_BOARD" >> "$GITHUB_OUTPUT"
+          echo "target_subtarget=$TARGET_SUBTARGET" >> "$GITHUB_OUTPUT"
+          echo "target_profile=$TARGET_PROFILE" >> "$GITHUB_OUTPUT"
+
+          {
+            echo '## Firmware output'
+            echo "- Target directory: \`${TARGET_DIR}\`"
+            echo "- Source commit: \`${SOURCE_SHORT}\`"
+            echo "- Profile: \`${TARGET_PROFILE:-not specified}\`"
+            echo '- Honk core: disabled; DAE and FlowCone retained'
+            echo '- Checksums: `SHA256SUMS`'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware artifact
+        if: steps.package.outputs.target_dir != '' && env.UPLOAD_FIRMWARE == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ImmortalWrt_x86_64_${{ steps.package.outputs.source_short }}
+          path: |
+            /mnt/workdir/openwrt/${{ steps.package.outputs.target_dir }}/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Create release metadata
+        id: release_meta
+        if: steps.package.outputs.target_dir != '' && env.UPLOAD_RELEASE == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="immortalwrt-x86_64-$(date '+%Y%m%d-%H%M')-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          RELEASE_NAME="ImmortalWrt x86_64 · $(date '+%Y-%m-%d %H:%M %Z')"
+
+          cat > "$GITHUB_WORKSPACE/release-notes.md" <<EOF
+          ## ImmortalWrt x86_64 firmware
+
+          | Item | Details |
+          |---|---|
+          | Build time | ${{ steps.package.outputs.build_time }} |
+          | Source branch | \`${REPO_BRANCH}\` |
+          | Source commit | \`${{ steps.package.outputs.source_commit }}\` |
+          | Target | \`${{ steps.package.outputs.target_board }}/${{ steps.package.outputs.target_subtarget }}\` |
+          | Profile | \`${{ steps.package.outputs.target_profile }}\` |
+          | Honk core | Disabled; DAE and FlowCone retained |
+          | Build configuration | \`config.build\` |
+          | Checksums | \`SHA256SUMS\` |
+
+          ### Notes
+          - This build follows the ImmortalWrt \`${REPO_BRANCH}\` branch at the commit above.
+          - Honk was disabled at its DAEU_WITH_HONK package option; the DAE backend remains enabled. This avoids the separate nightly-Rust / eBPF LLVM / bpf-linker build path.
+          - Verify downloaded images with the included SHA-256 file before flashing.
+          EOF
+
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "name=$RELEASE_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        if: steps.release_meta.outputs.tag != '' && steps.package.outputs.target_dir != ''
+        uses: softprops/action-gh-release@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: ${{ steps.release_meta.outputs.name }}
+          body_path: release-notes.md
+          files: /mnt/workdir/openwrt/${{ steps.package.outputs.target_dir }}/*
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          draft: false
+          prerelease: false
+          make_latest: true
+          generate_release_notes: false
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: Build_diagnostics_${{ github.run_number }}
+          path: |
+            /mnt/workdir/openwrt/logs/*.log
+            /mnt/workdir/openwrt/logs/config.build
+            /mnt/workdir/openwrt/.config
+            /mnt/workdir/openwrt/tmp/.config-package.in
+          if-no-files-found: ignore
+          compression-level: 6
+          retention-days: 14
+
+      - name: Clean old workflow runs
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Keep release assets untouched: releases may also be managed manually
+          # or by other workflows in this repository.
+          echo 'Pruning old completed workflow runs...'
+          CUTOFF="$(date -u -d "${WORKFLOW_RETENTION_DAYS} days ago" '+%Y-%m-%dT%H:%M:%SZ')"
+          mapfile -t OLD_RUNS < <(
+            gh run list --workflow "$GITHUB_WORKFLOW" --limit 100 \
+              --json databaseId,createdAt,status \
+              | jq -r --arg current "$GITHUB_RUN_ID" --arg cutoff "$CUTOFF" \
+                  --argjson keep "$KEEP_WORKFLOW_RUNS" '
+                    sort_by(.createdAt) | reverse | .[$keep:]
+                    | .[]
+                    | select((.databaseId | tostring) != $current)
+                    | select(.status == "completed" and .createdAt < $cutoff)
+                    | .databaseId'
+          )
+          for run_id in "${OLD_RUNS[@]}"; do
+            echo "Deleting old workflow run: $run_id"
+            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
+          done
+
+      - name: Final build summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '## Build result'
+            echo '| Stage | Result |'
+            echo '|---|---|'
+            echo '| Configuration | ${{ steps.config.outcome || 'not run' }} |'
+            echo '| Download | ${{ steps.download.outcome || 'not run' }} |'
+            echo '| Compile | ${{ steps.compile.outcome || 'not run' }} |'
+            echo '| Firmware collection | ${{ steps.package.outcome || 'not run' }} |'
+            echo '| Honk core | Disabled; DAE and FlowCone retained |'
+            echo
+            echo "Workflow run: [#${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+          } >> "$GITHUB_STEP_SUMMARY"
