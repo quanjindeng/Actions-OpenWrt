@@ -225,7 +225,7 @@ jobs:
           cp .config logs/config.input
 
           # 确认上游仍提供独立的 DAE / Honk 开关；接口变化时安全停止。
-          DAEU_PACKAGE_DIR="package/deng/daeuniverse/luci-app-daeuniverse"
+          DAEU_PACKAGE_DIR="package/deng/luci-app-daeuniverse"
           if [[ ! -d "$DAEU_PACKAGE_DIR" ]] || \
              ! grep -qE 'config[[:space:]]+DAEU_WITH_HONK' "$DAEU_PACKAGE_DIR/Makefile" || \
              ! grep -qE 'config[[:space:]]+DAEU_WITH_DAE' "$DAEU_PACKAGE_DIR/Makefile"; then
@@ -420,6 +420,62 @@ jobs:
           fi
           find -L dl -type f -size -1k -print -delete || true
           echo 'download_ok=true' >> "$GITHUB_OUTPUT"
+
+      - name: 修复 FlowCone Rust 链接器与 ccache 兼容性
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          FLOWCONE_MAKEFILE="package/deng/luci-app-flowcone/openwrt/flowcone/Makefile"
+
+          if [[ ! -f "$FLOWCONE_MAKEFILE" ]]; then
+            echo '提示：当前配置没有安装 FlowCone，跳过专用 Rust 链接器修复。'
+            exit 0
+          fi
+
+          # OpenWrt 开启 CONFIG_CCACHE 后，TARGET_CC 会变成：
+          #   ccache x86_64-openwrt-linux-musl-gcc
+          # Cargo 的 linker 字段只接受一个可执行文件路径，不能接受带空格的命令行。
+          # OpenWrt 在 rules.mk 中保留并导出 TARGET_CC_NOCACHE，供 Rust linker 使用。
+          if ! grep -Eq '^[[:space:]]*export[[:space:]]+TARGET_CC_NOCACHE' rules.mk; then
+            echo '错误：当前 OpenWrt rules.mk 未导出 TARGET_CC_NOCACHE，无法安全修复 FlowCone linker。' >&2
+            exit 1
+          fi
+
+          python3 - "$FLOWCONE_MAKEFILE" <<'PYPATCH'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          text = path.read_text(encoding='utf-8')
+          old = 'export CARGO_TARGET_$(RUST_TARGET_UPPER)_LINKER="$(TARGET_CC)";'
+          new = 'export CARGO_TARGET_$(RUST_TARGET_UPPER)_LINKER="$(TARGET_CC_NOCACHE)";'
+          old_count = text.count(old)
+
+          if old_count == 1:
+              text = text.replace(old, new, 1)
+              path.write_text(text, encoding='utf-8')
+              print('已将 FlowCone Cargo linker 改为 TARGET_CC_NOCACHE。')
+          elif old_count == 0 and new in text:
+              print('FlowCone Cargo linker 已经使用 TARGET_CC_NOCACHE，无需重复修改。')
+          else:
+              raise SystemExit(
+                  f'错误：FlowCone Makefile 中预期找到 1 条旧 linker 配置，实际找到 {old_count} 条。'
+                  '上游 Makefile 可能已变化，请检查后再更新补丁。'
+              )
+          PYPATCH
+
+          grep -nE 'CARGO_TARGET_.*_LINKER|CC_\$\(RUST_TARGET_UPPER\)' "$FLOWCONE_MAKEFILE"
+          if grep -Fq 'CARGO_TARGET_$(RUST_TARGET_UPPER)_LINKER="$(TARGET_CC)"' "$FLOWCONE_MAKEFILE"; then
+            echo '错误：FlowCone Cargo linker 仍然引用带 ccache 前缀的 TARGET_CC。' >&2
+            exit 1
+          fi
+          echo '修复完成：Rust 最终链接直接调用交叉 GCC；C/C++ 编译仍可使用 ccache。'
+          {
+            echo '### FlowCone Rust / ccache 兼容性'
+            echo '- Cargo linker：使用 `TARGET_CC_NOCACHE`（不含空格的真实交叉编译器路径）'
+            echo '- C/C++ 编译器：继续使用 `TARGET_CC`，保留 ccache 加速'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 编译固件
         id: compile
