@@ -126,8 +126,8 @@ git clone https://github.com/Openwrt-Passwall/openwrt-passwall2 package/deng/pas
 rm -rf feeds/packages/net/daed
 rm -rf feeds/luci/applications/luci-app-daed
 git clone https://github.com/QiuSimons/luci-app-daeuniverse package/deng/daeuniverse
-git clone https://github.com/QiuSimons/vmlinux-btf package/deng/vmlinux-btf
-git clone https://github.com/kenzok8/openwrt-honk package/deng/luci-app-honk
+git clone https://github.com/kenzok8/vmlinux-btf package/deng/vmlinux-btf
+git clone https://github.com/kenzok8/openwrt-honk package/deng/openwrt-honk
 
 #基于 eBPF TCX 的 Linux / OpenWrt 双栈 UDP Full-Cone NAT
 #硬件加速（PPE / DSA）会直接绕过 CPU 网络层及 TC 钩子，导致 FlowCone 无法截获并翻译报文。使用 FlowCone 时必须关闭硬件流表卸载；软件流表（Software Flow Offload）可正常兼容。
