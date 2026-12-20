@@ -1,4 +1,4 @@
-# ImmortalWrt x86_64 固件编译工作流（双 Honk 上游构建修正版 V8）
+# ImmortalWrt x86_64 固件编译工作流（双 Honk 上游构建修正版 V9）
 # 自动识别 luci-app-honk / luci-app-daeuniverse；分别调用各自上游锁定的 Honk 构建环境。
 # 修复 cargo-zigbuild 版本检测；避免 DIY 重复克隆与过时 CIFS 修改；按选择构建核心。
 
@@ -28,7 +28,8 @@ env:
   UPLOAD_FIRMWARE: 'true'
   UPLOAD_RELEASE: 'true'
   TZ: Asia/Shanghai
-  GOTOOLCHAIN: auto
+  # 按所选核心 go.mod 安装准确版本；禁止在构建期间隐式下载/切换 Go 工具链。
+  GOTOOLCHAIN: local
   # 选择 luci-app-daeuniverse 时默认同时构建两个核心；可在此改为 'false'。
   DAEU_WITH_HONK_DEFAULT: 'true'
   DAEU_WITH_DAE_DEFAULT: 'true'
@@ -106,12 +107,6 @@ jobs:
             python3-docutils python3-pyelftools qemu-utils re2c ripgrep rsync scons \
             squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip \
             vim wget xmlto xxd zlib1g-dev zstd file
-
-      - name: 安装 Go 工具链
-        uses: actions/setup-go@v7
-        with:
-          go-version: '1.26.10'
-          cache: false
 
       - name: 克隆 ImmortalWrt 源码
         shell: bash
@@ -631,6 +626,108 @@ jobs:
           echo '- Kconfig：`make defconfig` 成功' >> "$GITHUB_STEP_SUMMARY"
           echo '- ccache：已启用' >> "$GITHUB_STEP_SUMMARY"
 
+      - name: 按 DAE 上游 go.mod 准备源码并解析 Go 版本
+        id: dae_go_source
+        if: steps.config.outputs.honk_mode == 'daeuniverse' && steps.config.outputs.dae_enabled == 'true'
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          DAE_MAKEFILE='package/deng/daeuniverse/dae/Makefile'
+          DAE_SRC_DIR='package/deng/daeuniverse/dae/dae-src'
+          DAE_SRC_URL="$(sed -n 's/^[[:space:]]*DAE_SRC_URL:=//p' "$DAE_MAKEFILE" | head -n1)"
+          DAE_SRC_COMMIT="$(sed -n 's/^[[:space:]]*DAE_SRC_VERSION:=//p' "$DAE_MAKEFILE" | head -n1)"
+          [[ -n "$DAE_SRC_URL" && "$DAE_SRC_COMMIT" =~ ^[0-9a-f]{40}$ ]] || {
+            echo '错误：无法从 DAE Makefile 读取有效的源码 URL/40 位 commit。' >&2
+            exit 1
+          }
+
+          # 预先检出 Makefile 锁定的同一份源码，只读取 go.mod；正式构建脚本会复用该目录并初始化子模块。
+          if [[ -d "$DAE_SRC_DIR/.git" ]]; then
+            CURRENT_URL="$(git -C "$DAE_SRC_DIR" remote get-url origin 2>/dev/null || true)"
+            CURRENT_COMMIT="$(git -C "$DAE_SRC_DIR" rev-parse HEAD 2>/dev/null || true)"
+            if [[ "$CURRENT_URL" != "$DAE_SRC_URL" || "$CURRENT_COMMIT" != "$DAE_SRC_COMMIT" ]]; then
+              rm -rf "$DAE_SRC_DIR"
+            fi
+          elif [[ -e "$DAE_SRC_DIR" ]]; then
+            rm -rf "$DAE_SRC_DIR"
+          fi
+
+          if [[ ! -d "$DAE_SRC_DIR/.git" ]]; then
+            mkdir -p "$(dirname "$DAE_SRC_DIR")"
+            DAE_TMP="$(mktemp -d "$(dirname "$DAE_SRC_DIR")/.dae-src.XXXXXX")"
+            if ! git init -q "$DAE_TMP" || \
+               ! git -C "$DAE_TMP" remote add origin "$DAE_SRC_URL" || \
+               ! git -C "$DAE_TMP" fetch --depth=1 origin "$DAE_SRC_COMMIT" || \
+               ! git -C "$DAE_TMP" checkout -q --detach FETCH_HEAD; then
+              rm -rf "$DAE_TMP"
+              echo '错误：无法获取 DAE Makefile 锁定的源码 commit。' >&2
+              exit 1
+            fi
+            mv "$DAE_TMP" "$DAE_SRC_DIR"
+          fi
+
+          [[ "$(git -C "$DAE_SRC_DIR" remote get-url origin)" == "$DAE_SRC_URL" ]]
+          [[ "$(git -C "$DAE_SRC_DIR" rev-parse HEAD)" == "$DAE_SRC_COMMIT" ]]
+          [[ -s "$DAE_SRC_DIR/go.mod" ]] || {
+            echo '错误：DAE 固定 commit 中不存在 go.mod。' >&2
+            exit 1
+          }
+
+          # 优先使用 go.mod 的 toolchain 指令；没有时使用 go 指令。
+          # setup-go 会安装精确补丁版本，避免 GOTOOLCHAIN=local 下运行时版本不足。
+          DAE_REQUIRED_GO="$(python3 - "$DAE_SRC_DIR/go.mod" <<'PYGO'
+          from pathlib import Path
+          import re, sys
+          text = Path(sys.argv[1]).read_text(encoding='utf-8')
+          toolchain = re.search(r'(?m)^\s*toolchain\s+go(\d+\.\d+(?:\.\d+)?)\s*(?:(?:#|//).*)?$', text)
+          go_line = re.search(r'(?m)^\s*go\s+(\d+\.\d+(?:\.\d+)?)\s*(?:(?:#|//).*)?$', text)
+          version = toolchain.group(1) if toolchain else (go_line.group(1) if go_line else '')
+          if not version:
+              raise SystemExit('无法从 DAE go.mod 解析 go/toolchain 版本指令')
+          print(version)
+          PYGO
+          )"
+          [[ "$DAE_REQUIRED_GO" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || {
+            echo "错误：DAE go.mod 给出了无法识别的 Go 版本：$DAE_REQUIRED_GO" >&2
+            exit 1
+          }
+
+          echo "go_version=$DAE_REQUIRED_GO" >> "$GITHUB_OUTPUT"
+          echo "dae_commit=$DAE_SRC_COMMIT" >> "$GITHUB_OUTPUT"
+          {
+            echo '### DAE 上游 Go 工具链要求'
+            echo "- DAE 源码 commit：\`$DAE_SRC_COMMIT\`"
+            echo "- go.mod 文件：\`$DAE_SRC_DIR/go.mod\`"
+            echo "- 要求安装 Go：\`$DAE_REQUIRED_GO\`"
+            echo '- Go 版本直接来自该 commit 的 go.mod（优先 toolchain 指令），不再使用 workflow 中的旧固定版本。'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 安装与所选核心兼容的 Go 工具链
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ steps.dae_go_source.outputs.go_version || '1.26.10' }}
+          cache: false
+
+      - name: 验证 Go 工具链满足 DAE 最低版本
+        if: steps.dae_go_source.outputs.go_version != ''
+        shell: bash
+        env:
+          DAE_REQUIRED_GO: ${{ steps.dae_go_source.outputs.go_version }}
+        run: |
+          set -euo pipefail
+          ACTUAL_GO="$(go env GOVERSION | sed 's/^go//')"
+          python3 - "$DAE_REQUIRED_GO" "$ACTUAL_GO" <<'PYVERIFYGO'
+          import sys
+          def version(value):
+              parts = [int(item) for item in value.split('.')]
+              return tuple((parts + [0, 0, 0])[:3])
+          required, actual = sys.argv[1:]
+          if version(actual) < version(required):
+              raise SystemExit(f'错误：当前 Go {actual} 低于 DAE 要求的 Go {required}')
+          print(f'Go 工具链验证通过：实际 {actual}，DAE 要求 {required}')
+          PYVERIFYGO
+
       - name: 按已选组件安装稳定版 Rust
         if: steps.config.outputs.honk_enabled == 'true' || steps.config.outputs.flowcone_enabled == 'true'
         uses: dtolnay/rust-toolchain@stable
@@ -754,6 +851,8 @@ jobs:
         if: steps.config.outputs.honk_enabled == 'true' || steps.config.outputs.dae_enabled == 'true'
         working-directory: /mnt/workdir/openwrt
         shell: bash
+        env:
+          DAE_REQUIRED_GO: ${{ steps.dae_go_source.outputs.go_version }}
         run: |
           set -euo pipefail
           OPENWRT_HONK="$PWD/package/deng/openwrt-honk"
@@ -1072,11 +1171,25 @@ jobs:
               fi
               export BPF_CLANG
               DAE_GO_VERSION="$(go version)"
+              if [[ -n "$DAE_REQUIRED_GO" ]]; then
+                ACTUAL_GO="$(go env GOVERSION | sed 's/^go//')"
+                python3 - "$DAE_REQUIRED_GO" "$ACTUAL_GO" <<'PYDAEGO'
+          import sys
+          def version(value):
+              parts = [int(item) for item in value.split('.')]
+              return tuple((parts + [0, 0, 0])[:3])
+          required, actual = sys.argv[1:]
+          if version(actual) < version(required):
+              raise SystemExit(f'错误：DAE 构建前检查发现 Go {actual} 低于要求的 Go {required}')
+          print(f'DAE Go 版本满足要求：{actual} >= {required}')
+          PYDAEGO
+              fi
               DAE_META_FILE="$DAEUNIVERSE/dae/files/dae.bin.ci-toolchain"
               DAE_META_HASH="$({
                 printf '%s\n' \
                   "dae_commit=$DAE_CORE_COMMIT" \
                   "go=$DAE_GO_VERSION" \
+                  "go_required=$DAE_REQUIRED_GO" \
                   "clang=$CLANG_VERSION" \
                   "llvm_strip=$STRIP_VERSION" \
                   "go_toolchain=$GOTOOLCHAIN"
@@ -1114,6 +1227,7 @@ jobs:
             echo "rust_version=$RUST_VERSION"
             echo "ebpf_rust_version=$EBPF_RUST_VERSION"
             echo "dae_go_version=$DAE_GO_VERSION"
+            echo "dae_go_required_version=$DAE_REQUIRED_GO"
             echo "clang_version=$CLANG_VERSION"
           } >> "$GITHUB_OUTPUT"
           {
@@ -1364,6 +1478,7 @@ jobs:
           CORE_RUST_VERSION: ${{ steps.core.outputs.rust_version }}
           EBPF_RUST_VERSION: ${{ steps.core.outputs.ebpf_rust_version }}
           DAE_GO_VERSION: ${{ steps.core.outputs.dae_go_version }}
+          DAE_GO_REQUIRED_VERSION: ${{ steps.core.outputs.dae_go_required_version }}
           CLANG_VERSION: ${{ steps.core.outputs.clang_version }}
           OPENWRT_HONK_REPO_COMMIT: ${{ steps.honk_sources.outputs.openwrt_honk_commit }}
           DAEUNIVERSE_REPO_COMMIT: ${{ steps.honk_sources.outputs.daeuniverse_commit }}
@@ -1427,7 +1542,8 @@ jobs:
           | Zig | ${ZIG_VERSION:-未使用} |
           | Rust stable / eBPF nightly | ${RUST_CHANNEL:-未使用} / ${EBPF_CHANNEL:-未使用} |
           | Rustc stable / nightly | ${CORE_RUST_VERSION:-未使用} / ${EBPF_RUST_VERSION:-未使用} |
-          | DAE Go / Clang | ${DAE_GO_VERSION:-未使用} / ${CLANG_VERSION:-未使用} |
+          | DAE Go / 上游最低要求 | ${DAE_GO_VERSION:-未使用} / ${DAE_GO_REQUIRED_VERSION:-未启用} |
+          | Clang | ${CLANG_VERSION:-未使用} |
           | openwrt-honk 仓库提交 | ${OPENWRT_HONK_REPO_COMMIT:-未记录} |
           | daeuniverse 仓库提交 | ${DAEUNIVERSE_REPO_COMMIT:-未记录} |
           | 构建环境 | ubuntu-24.04 |
@@ -1520,6 +1636,7 @@ jobs:
           CORE_RUST_VERSION: ${{ steps.core.outputs.rust_version }}
           EBPF_RUST_VERSION: ${{ steps.core.outputs.ebpf_rust_version }}
           DAE_GO_VERSION: ${{ steps.core.outputs.dae_go_version }}
+          DAE_GO_REQUIRED_VERSION: ${{ steps.core.outputs.dae_go_required_version }}
           CLANG_VERSION: ${{ steps.core.outputs.clang_version }}
           OPENWRT_HONK_REPO_COMMIT: ${{ steps.honk_sources.outputs.openwrt_honk_commit }}
           DAEUNIVERSE_REPO_COMMIT: ${{ steps.honk_sources.outputs.daeuniverse_commit }}
@@ -1551,7 +1668,8 @@ jobs:
           | cargo-zigbuild | ${CARGO_ZIGBUILD_VERSION:-未使用} |
           | Rust stable / eBPF nightly | ${RUST_CHANNEL:-未使用} / ${EBPF_CHANNEL:-未使用} |
           | Rustc stable / nightly | ${CORE_RUST_VERSION:-未使用} / ${EBPF_RUST_VERSION:-未使用} |
-          | Go / Clang | ${DAE_GO_VERSION:-未使用} / ${CLANG_VERSION:-未使用} |
+          | Go / DAE 上游最低要求 | ${DAE_GO_VERSION:-未使用} / ${DAE_GO_REQUIRED_VERSION:-未启用} |
+          | Clang | ${CLANG_VERSION:-未使用} |
           | openwrt-honk 仓库提交 | ${OPENWRT_HONK_REPO_COMMIT:-未记录} |
           | daeuniverse 仓库提交 | ${DAEUNIVERSE_REPO_COMMIT:-未记录} |
           | 构建配置 | `config.build` |
