@@ -312,11 +312,16 @@ jobs:
           PYDEFAULT
           }
           set_config() {
-            local symbol="$1" value="$2"
-            python3 - "$symbol" "$value" <<'PYSET'
+            local symbol="$1" value="$2" config_line
+            case "$value" in
+              y) config_line="${symbol}=y" ;;
+              n) config_line="# ${symbol} is not set" ;;
+              *) echo "错误：set_config 仅支持 y/n，收到 ${value}" >&2; return 1 ;;
+            esac
+            python3 - "$symbol" "$config_line" <<'PYSET'
           from pathlib import Path
           import re, sys
-          symbol, value = sys.argv[1:]
+          symbol, config_line = sys.argv[1:]
           p = Path('.config')
           lines = p.read_text(encoding='utf-8', errors='replace').splitlines()
           pattern = re.compile(rf'^(?:{re.escape(symbol)}=.*|# {re.escape(symbol)} is not set)$')
@@ -324,12 +329,12 @@ jobs:
           for line in lines:
               if pattern.match(line):
                   if not inserted:
-                      out.append(f'{symbol}={value}')
+                      out.append(config_line)
                       inserted = True
               else:
                   out.append(line)
           if not inserted:
-              out.append(f'{symbol}={value}')
+              out.append(config_line)
           p.write_text('\n'.join(out) + '\n', encoding='utf-8')
           PYSET
           }
@@ -423,6 +428,25 @@ jobs:
             disable_makefile "$DAEUNIVERSE/luci-app-daeuniverse/Makefile"
           fi
 
+          # DAEUniverse 的 LuCI 包只声明运行时依赖；这里显式把所选核心设为 y，
+          # 确保核心 APK/IPK 一定进入本次编译和固件包仓库，而不只是出现在依赖元数据中。
+          if [[ "$HONK_MODE" == daeuniverse ]]; then
+            if [[ "$HONK_ENABLED" == true ]]; then
+              set_config CONFIG_DAEU_WITH_HONK y
+              set_config CONFIG_PACKAGE_honk y
+            else
+              set_config CONFIG_DAEU_WITH_HONK n
+              set_config CONFIG_PACKAGE_honk n
+            fi
+            if [[ "$DAE_ENABLED" == true ]]; then
+              set_config CONFIG_DAEU_WITH_DAE y
+              set_config CONFIG_PACKAGE_dae y
+            else
+              set_config CONFIG_DAEU_WITH_DAE n
+              set_config CONFIG_PACKAGE_dae n
+            fi
+          fi
+
           # ccache 是普通 C/C++ 包构建加速，不参与 Rust linker 字段。
           set_config CONFIG_CCACHE y
 
@@ -471,7 +495,7 @@ jobs:
               grep -Eq '^CONFIG_PACKAGE_luci-app-honk=(y|m)$' .config || {
                 echo '错误：最终配置未保留 luci-app-honk。' >&2; exit 1;
               }
-              grep -Eq '^CONFIG_PACKAGE_honk=(y|m)$' .config || {
+              grep -Eq '^CONFIG_PACKAGE_honk=y$' .config || {
                 echo '错误：最终配置未保留 honk 核心包。' >&2; exit 1;
               }
               ;;
@@ -480,12 +504,12 @@ jobs:
                 echo '错误：最终配置未保留 luci-app-daeuniverse。' >&2; exit 1;
               }
               if [[ "$HONK_ENABLED" == true ]]; then
-                grep -Eq '^CONFIG_PACKAGE_honk=(y|m)$' .config || {
+                grep -Eq '^CONFIG_PACKAGE_honk=y$' .config || {
                   echo '错误：DAEU_WITH_HONK 已启用，但最终配置没有 honk 核心包。' >&2; exit 1;
                 }
               fi
               if [[ "$DAE_ENABLED" == true ]]; then
-                grep -Eq '^CONFIG_PACKAGE_dae=(y|m)$' .config || {
+                grep -Eq '^CONFIG_PACKAGE_dae=y$' .config || {
                   echo '错误：DAEU_WITH_DAE 已启用，但最终配置没有 dae 核心包。' >&2; exit 1;
                 }
               fi
@@ -1124,6 +1148,67 @@ jobs:
             echo '- Cargo linker：使用 `TARGET_CC_NOCACHE`（不含空格的真实交叉编译器路径）'
             echo '- C/C++ 编译器：继续使用 `TARGET_CC`，保留 ccache 加速'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 预先构建并验证 DAEUniverse 核心软件包
+        id: daeuniverse_packages
+        if: steps.config.outputs.honk_mode == 'daeuniverse'
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        env:
+          HONK_ENABLED: ${{ steps.config.outputs.honk_enabled }}
+          DAE_ENABLED: ${{ steps.config.outputs.dae_enabled }}
+        run: |
+          set -euo pipefail
+          JOBS="$(nproc)"
+          TARGETS=()
+          REQUIRED_PACKAGES=()
+
+          if [[ "$HONK_ENABLED" == true ]]; then
+            TARGETS+=(package/deng/daeuniverse/honk/compile)
+            REQUIRED_PACKAGES+=(honk)
+          fi
+          if [[ "$DAE_ENABLED" == true ]]; then
+            TARGETS+=(package/deng/daeuniverse/dae/compile)
+            REQUIRED_PACKAGES+=(dae)
+          fi
+          TARGETS+=(package/deng/daeuniverse/luci-app-daeuniverse/compile)
+          REQUIRED_PACKAGES+=(luci-app-daeuniverse)
+
+          if (( ${#TARGETS[@]} == 0 )); then
+            echo '错误：DAEUniverse 已选择，但没有任何可构建的软件包目标。' >&2
+            exit 1
+          fi
+
+          echo '正在单独构建 DAEUniverse 已选择的软件包：'
+          printf '  - %s\n' "${TARGETS[@]}"
+          if ! make -j"$JOBS" "${TARGETS[@]}" V=s 2>&1 | tee logs/daeuniverse-packages.log; then
+            echo '错误：DAEUniverse 软件包的独立构建失败。' >&2
+            exit 1
+          fi
+
+          # APK/IPK 文件名分别使用 package-version.apk / package_version.ipk。
+          for package in "${REQUIRED_PACKAGES[@]}"; do
+            if ! find bin/packages -type f \
+              \( -name "${package}-*.apk" -o -name "${package}_*.ipk" \) -print -quit 2>/dev/null | grep -q .; then
+              echo "错误：${package} 编译命令返回成功，但 bin/packages 中没有生成对应安装包。" >&2
+              echo '当前包输出目录：' >&2
+              find bin/packages -maxdepth 5 -type f 2>/dev/null | sort | tail -n 100 >&2 || true
+              echo 'DAEUniverse 构建日志末尾：' >&2
+              tail -n 160 logs/daeuniverse-packages.log >&2 || true
+              exit 1
+            fi
+            echo "已验证软件包：${package}"
+          done
+
+          {
+            echo '### DAEUniverse 软件包预构建验证'
+            echo '- 已按最终 .config 显式选择核心，并单独调用各自 OpenWrt compile target。'
+            for package in "${REQUIRED_PACKAGES[@]}"; do
+              path="$(find bin/packages -type f \( -name "${package}-*.apk" -o -name "${package}_*.ipk" \) -print -quit 2>/dev/null || true)"
+              echo "- ${package}：\`${path:-未找到}\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo 'daeuniverse_packages_ok=true' >> "$GITHUB_OUTPUT"
 
       - name: 编译固件
         id: compile
