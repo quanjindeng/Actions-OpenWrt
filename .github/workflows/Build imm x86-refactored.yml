@@ -1,4 +1,4 @@
-# ImmortalWrt x86_64 固件编译工作流
+# ImmortalWrt x86_64 固件编译工作流（双 Honk 上游 feed 修正版）
 # 自动识别 luci-app-honk / luci-app-daeuniverse；分别调用各自上游锁定的 Honk 构建环境。
 # 仅构建配置中实际选择的核心；核验工具链指纹、缓存依赖并校验 Release 附件。
 
@@ -29,6 +29,9 @@ env:
   UPLOAD_RELEASE: 'true'
   TZ: Asia/Shanghai
   GOTOOLCHAIN: auto
+  # 选择 luci-app-daeuniverse 时默认同时构建两个核心；可在此改为 'false'。
+  DAEU_WITH_HONK_DEFAULT: 'true'
+  DAEU_WITH_DAE_DEFAULT: 'true'
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
   CCACHE_DIR: /mnt/workdir/openwrt/.ccache
   CCACHE_MAXSIZE: 5G
@@ -284,33 +287,10 @@ jobs:
           test -f "$DAEUNIVERSE/honk/honk_toolchain.sh"
 
           enabled() { grep -Eq "^$1=(y|m)$" .config; }
-          explicitly_disabled() { grep -Eq "^# $1 is not set$|^$1=n$" .config; }
-          # 核心开关以用户 .config 中的显式值优先；未设置时再读取上游 LuCI Makefile 的真实 Kconfig default。
-          # 不把“默认 y”硬编码在 workflow，避免上游调整默认值后误编译未选择的核心。
-          default_y_unless_disabled() {
-            local symbol="$1"
-            if grep -Eq "^${symbol}=y$" .config; then return 0; fi
-            if explicitly_disabled "$symbol"; then return 1; fi
-            python3 - "$DAEUNIVERSE/luci-app-daeuniverse/Makefile" "$symbol" <<'PYDEFAULT'
-          import re, sys
-          from pathlib import Path
-          path, symbol = Path(sys.argv[1]), sys.argv[2]
-          lines = path.read_text(encoding='utf-8').splitlines()
-          start = None
-          for i, line in enumerate(lines):
-              if re.match(rf'^\s*config\s+{re.escape(symbol)}\s*$', line):
-                  start = i + 1
-                  break
-          if start is None:
-              raise SystemExit(1)
-          for line in lines[start:]:
-              if re.match(r'^\s*(?:config\s+|endef\s*$)', line):
-                  break
-              if re.match(r'^\s*default\s+y(?:\s*(?:#.*)?)$', line):
-                  raise SystemExit(0)
-          raise SystemExit(1)
-          PYDEFAULT
-          }
+          # DAEUniverse 默认同时启用 Honk 与 DAE。旧 .config 中的 n 可能来自此前包未注册时的 defconfig，
+          # 因此不把历史 is-not-set 记录误判为用户主动关闭；需要关闭时修改 workflow 顶部两个 *_DEFAULT。
+          case "$DAEU_WITH_HONK_DEFAULT" in true|false) ;; *) echo '错误：DAEU_WITH_HONK_DEFAULT 只能为 true/false。' >&2; exit 1 ;; esac
+          case "$DAEU_WITH_DAE_DEFAULT" in true|false) ;; *) echo '错误：DAEU_WITH_DAE_DEFAULT 只能为 true/false。' >&2; exit 1 ;; esac
           set_config() {
             local symbol="$1" value="$2" config_line
             case "$value" in
@@ -400,18 +380,24 @@ jobs:
             disable_makefile "$DAEUNIVERSE/luci-app-daeuniverse/Makefile"
           elif [[ "$USE_DAEUNIVERSE" == true ]]; then
             HONK_MODE=daeuniverse
-            HONK_ENABLED=false
-            DAE_ENABLED=false
-            if default_y_unless_disabled CONFIG_DAEU_WITH_HONK; then HONK_ENABLED=true; fi
-            if default_y_unless_disabled CONFIG_DAEU_WITH_DAE; then DAE_ENABLED=true; fi
+            HONK_ENABLED="$DAEU_WITH_HONK_DEFAULT"
+            DAE_ENABLED="$DAEU_WITH_DAE_DEFAULT"
+            grep -Eq '^[[:space:]]*config[[:space:]]+DAEU_WITH_HONK[[:space:]]*$' "$DAEUNIVERSE/luci-app-daeuniverse/Makefile" || {
+              echo '错误：上游 LuCI Makefile 不再定义 DAEU_WITH_HONK，需重新核对默认配置接口。' >&2; exit 1;
+            }
+            grep -Eq '^[[:space:]]*config[[:space:]]+DAEU_WITH_DAE[[:space:]]*$' "$DAEUNIVERSE/luci-app-daeuniverse/Makefile" || {
+              echo '错误：上游 LuCI Makefile 不再定义 DAEU_WITH_DAE，需重新核对默认配置接口。' >&2; exit 1;
+            }
+            grep -Fq 'define Package/honk' "$DAEUNIVERSE/honk/Makefile" || {
+              echo '错误：DAEUniverse honk/Makefile 未定义 Package/honk。' >&2; exit 1;
+            }
+            grep -Fq 'define Package/dae' "$DAEUNIVERSE/dae/Makefile" || {
+              echo '错误：DAEUniverse dae/Makefile 未定义 Package/dae。' >&2; exit 1;
+            }
             disable_makefile "$OPENWRT_HONK/honk/Makefile"
             disable_makefile "$OPENWRT_HONK/luci-app-honk/Makefile"
-            if [[ "$HONK_ENABLED" != true ]]; then
-              disable_makefile "$DAEUNIVERSE/honk/Makefile"
-            fi
-            if [[ "$DAE_ENABLED" != true ]]; then
-              disable_makefile "$DAEUNIVERSE/dae/Makefile"
-            fi
+            # 两个核心包的 Makefile 必须保持可见，供 LuCI 条件依赖解析；
+            # 是否实际编译由 CONFIG_DAEU_WITH_* 和 CONFIG_PACKAGE_* 控制。
           else
             HONK_MODE=none
             HONK_ENABLED=false
@@ -426,6 +412,13 @@ jobs:
             disable_makefile "$DAEUNIVERSE/honk/Makefile"
             disable_makefile "$DAEUNIVERSE/dae/Makefile"
             disable_makefile "$DAEUNIVERSE/luci-app-daeuniverse/Makefile"
+          fi
+
+          # 上游包位于 package/deng/<repo>/<package>/Makefile，保留原路径供 OpenWrt 扫描。
+          # 不创建第二套 feed symlink，避免同一源码重复注册。
+          if [[ "$HONK_MODE" == openwrt-honk ]]; then
+            # luci-app-honk 对应的核心包必须进入最终固件，不只生成 LuCI 页面。
+            set_config CONFIG_PACKAGE_honk y
           fi
 
           # DAEUniverse 的 LuCI 包只声明运行时依赖；这里显式把所选核心设为 y，
@@ -566,7 +559,8 @@ jobs:
             echo "- DAE 核心：\`$DAE_ENABLED\`"
             echo "- FlowCone：\`$FLOWCONE_ENABLED\`"
             echo '- 未选择仓库的重复核心 Makefile 已停用，避免两个 `honk` 包定义冲突。'
-            echo '- DAEUniverse 的 Honk / DAE 核心开关优先读取 .config 显式值；未设置时从上游 LuCI Makefile 动态读取 Kconfig 默认值。'
+            echo "- DAEUniverse 默认核心策略：Honk=${DAEU_WITH_HONK_DEFAULT}；DAE=${DAEU_WITH_DAE_DEFAULT}（在 workflow 顶部可修改）。"
+            echo '- 核心包 Makefile 保持在仓库原始 package/deng 路径，由 OpenWrt 正常扫描；未选中的核心仅通过 Kconfig 关闭。'
             if [[ "$HONK_ENABLED" == true || "$DAE_ENABLED" == true ]]; then
               echo '- eBPF/BTF 内核选项：已请求启用，并在最终配置中验证。'
             else
@@ -1149,6 +1143,44 @@ jobs:
             echo '- C/C++ 编译器：继续使用 `TARGET_CC`，保留 ccache 加速'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: 准备 OpenWrt 主机工具与交叉工具链
+        if: steps.config.outputs.honk_mode == 'daeuniverse'
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          JOBS="$(nproc)"
+          mkdir -p logs
+          echo '第一阶段：构建并安装 OpenWrt 主机工具（含 openssl、sed）。'
+          if ! make -j"$JOBS" tools/install V=s 2>&1 | tee logs/tools-install.log; then
+            echo '错误：OpenWrt 主机工具构建失败。' >&2
+            exit 1
+          fi
+          for tool in openssl sed; do
+            if [[ ! -x "staging_dir/host/bin/${tool}" ]]; then
+              echo "错误：tools/install 完成后仍缺少 staging_dir/host/bin/${tool}。" >&2
+              tail -n 120 logs/tools-install.log >&2 || true
+              exit 1
+            fi
+            echo "已验证主机工具：staging_dir/host/bin/${tool}"
+          done
+          echo '第二阶段：准备目标交叉工具链。'
+          if ! make -j"$JOBS" toolchain/install V=s 2>&1 | tee logs/toolchain-install.log; then
+            echo '错误：OpenWrt 目标交叉工具链安装失败。' >&2
+            exit 1
+          fi
+          echo '第三阶段：准备目标内核与目标侧 staging。'
+          if ! make -j"$JOBS" target/compile V=s 2>&1 | tee logs/target-compile.log; then
+            echo '错误：OpenWrt target/compile 失败，无法安全预构建依赖内核模块的软件包。' >&2
+            exit 1
+          fi
+          {
+            echo '### OpenWrt 工具链准备'
+            echo '- 主机工具：`tools/install` 成功；已验证 openssl、sed。'
+            echo '- 目标交叉工具链：`toolchain/install` 成功。'
+            echo '- 目标内核与 staging：`target/compile` 成功。'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: 预先构建并验证 DAEUniverse 核心软件包
         id: daeuniverse_packages
         if: steps.config.outputs.honk_mode == 'daeuniverse'
@@ -1183,6 +1215,7 @@ jobs:
           printf '  - %s\n' "${TARGETS[@]}"
           if ! make -j"$JOBS" "${TARGETS[@]}" V=s 2>&1 | tee logs/daeuniverse-packages.log; then
             echo '错误：DAEUniverse 软件包的独立构建失败。' >&2
+            echo '请检查 logs/daeuniverse-packages.log，以及 tools-install.log / toolchain-install.log。' >&2
             exit 1
           fi
 
@@ -1202,7 +1235,7 @@ jobs:
 
           {
             echo '### DAEUniverse 软件包预构建验证'
-            echo '- 已按最终 .config 显式选择核心，并单独调用各自 OpenWrt compile target。'
+            echo '- 已在原始 package/deng 目录中编译已选择的软件包，并在预编译前准备好 OpenWrt host tools / toolchain。'
             for package in "${REQUIRED_PACKAGES[@]}"; do
               path="$(find bin/packages -type f \( -name "${package}-*.apk" -o -name "${package}_*.ipk" \) -print -quit 2>/dev/null || true)"
               echo "- ${package}：\`${path:-未找到}\`"
