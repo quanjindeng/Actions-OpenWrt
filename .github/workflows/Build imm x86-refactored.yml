@@ -1,6 +1,6 @@
-# ImmortalWrt x86_64 固件编译工作流（双 Honk 上游 feed 修正版）
+# ImmortalWrt x86_64 固件编译工作流（双 Honk 上游构建修正版 V8）
 # 自动识别 luci-app-honk / luci-app-daeuniverse；分别调用各自上游锁定的 Honk 构建环境。
-# 仅构建配置中实际选择的核心；核验工具链指纹、缓存依赖并校验 Release 附件。
+# 修复 cargo-zigbuild 版本检测；避免 DIY 重复克隆与过时 CIFS 修改；按选择构建核心。
 
 name: 编译 ImmortalWrt x86_64 固件
 
@@ -270,7 +270,66 @@ jobs:
             exit 1
           fi
           install -m 0644 "$GITHUB_WORKSPACE/$CONFIG_FILE" .config
-          bash "$GITHUB_WORKSPACE/$DIY_P2_SH"
+          # 两个 Honk 仓库已在前置步骤克隆并校验；从用户 DIY 脚本副本中跳过重复 clone 行。
+          # 同时将旧 feed 中已不存在的 CIFS init 脚本修改改为存在性判断。
+          # 不修改仓库中的原始 diy 脚本，也不影响脚本内其他软件包的下载与配置。
+          OPENWRT_HONK_DIR="$PWD/package/deng/openwrt-honk"
+          DAEUNIVERSE_DIR="$PWD/package/deng/daeuniverse"
+          for repo_dir in "$OPENWRT_HONK_DIR" "$DAEUNIVERSE_DIR"; do
+            [[ -d "$repo_dir/.git" ]] || {
+              echo "错误：Honk 上游源码未准备完成：$repo_dir" >&2
+              exit 1
+            }
+          done
+
+          DIY_P2_EFFECTIVE="$RUNNER_TEMP/diy-imm-x86-idempotent.sh"
+          python3 - "$GITHUB_WORKSPACE/$DIY_P2_SH" "$DIY_P2_EFFECTIVE" <<'PYDIY'
+          from pathlib import Path
+          import sys
+
+          source, destination = map(Path, sys.argv[1:])
+          targets = (
+              ("QiuSimons/luci-app-daeuniverse", "package/deng/daeuniverse"),
+              ("kenzok8/openwrt-honk", "package/deng/openwrt-honk"),
+          )
+          cifs_path = "feeds/luci/applications/luci-app-cifs-mount/root/etc/init.d/cifs"
+          kept = []
+          removed = []
+          guarded_cifs = False
+
+          for line in source.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True):
+              stripped = line.lstrip()
+              if not stripped.startswith("#") and "git clone" in line:
+                  match = next(
+                      ((repo, path) for repo, path in targets if repo in line and path in line),
+                      None,
+                  )
+                  if match:
+                      removed.append(match[0])
+                      continue
+
+              if not stripped.startswith("#") and "sed -i" in line and cifs_path in line:
+                  kept.extend([
+                      f'if [[ -f "{cifs_path}" ]]; then\n',
+                      f'    {line.strip()}\n',
+                      'else\n',
+                      f'    echo "提示：当前 ImmortalWrt feed 不含 {cifs_path}，跳过旧版 CIFS 修改。"\n',
+                      'fi\n',
+                  ])
+                  guarded_cifs = True
+                  continue
+
+              kept.append(line)
+
+          destination.write_text("".join(kept), encoding="utf-8")
+          print("已为本次运行生成幂等 DIY 脚本副本。")
+          for repo, _ in targets:
+              status = "跳过重复克隆" if repo in removed else "脚本中未发现重复克隆命令"
+              print(f"  - {repo}: {status}")
+          print("  - CIFS 旧版路径：" + ("已增加文件存在性判断" if guarded_cifs else "未发现对应修改命令"))
+          PYDIY
+
+          bash "$DIY_P2_EFFECTIVE"
 
       - name: 根据固件配置选择 Honk 实现并解析依赖
         id: config
@@ -917,13 +976,17 @@ jobs:
               }
               CURRENT_CARGO_ZIGBUILD=''
               if command -v cargo-zigbuild >/dev/null 2>&1; then
-                CURRENT_CARGO_ZIGBUILD="$(cargo zigbuild --version 2>&1 | head -n1 || true)"
+                CURRENT_CARGO_ZIGBUILD="$(cargo-zigbuild --version 2>&1 || true)"
               fi
               if [[ "$CURRENT_CARGO_ZIGBUILD" != "cargo-zigbuild $PLANNED_CARGO_ZIGBUILD_VERSION" ]]; then
                 echo "正在安装 cargo-zigbuild ${PLANNED_CARGO_ZIGBUILD_VERSION}（锁定版本与依赖）……"
                 cargo install --locked --force --version "$PLANNED_CARGO_ZIGBUILD_VERSION" cargo-zigbuild
               fi
-              CARGO_ZIGBUILD_VERSION="$(cargo zigbuild --version 2>&1 | head -n1)"
+              if ! CARGO_ZIGBUILD_VERSION="$(cargo-zigbuild --version 2>&1)"; then
+                echo '错误：cargo-zigbuild 已安装，但直接执行版本检查失败。' >&2
+                printf '%s\n' "$CARGO_ZIGBUILD_VERSION" >&2
+                exit 1
+              fi
               [[ "$CARGO_ZIGBUILD_VERSION" == "cargo-zigbuild $PLANNED_CARGO_ZIGBUILD_VERSION" ]] || {
                 echo "错误：cargo-zigbuild 版本不匹配，期望 ${PLANNED_CARGO_ZIGBUILD_VERSION}，实际 ${CARGO_ZIGBUILD_VERSION:-无法读取}。" >&2
                 exit 1
