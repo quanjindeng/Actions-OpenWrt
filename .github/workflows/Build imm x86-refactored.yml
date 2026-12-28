@@ -1,10 +1,9 @@
-# ImmortalWrt x86_64 固件构建工作流 V14
-# Honk / DAE 核心使用上游预编译二进制；QuickFile 使用 ImmortalWrt 内置 Rust 工具链。
-# QuickFile：适配 ImmortalWrt 当前 include/rust-package.mk，不再依赖已移除的 feeds/packages/lang/rust。
-# kenzok8/openwrt-honk：由上游 honk/Makefile 下载带 PKG_HASH 的预编译归档。
-# QiuSimons/luci-app-daeuniverse：从上游最新 Release 下载匹配版本的 x86_64 APK/IPK，提取核心后仅打包。
+# ImmortalWrt x86_64 固件构建工作流 V16
+# Honk / DAE 使用上游预编译核心；不编译其源码。
+# PassWall / PassWall2 保留 LuCI 应用，但禁用 Shadowsocks、ShadowsocksR 及其专用插件。
+# QuickFile / FlowCone 仅在 .config 选择时启用各自所需的 Rust 构建环境。
 
-name: 编译 ImmortalWrt x86_64 固件（预编译核心版 · Rust feed 兼容修复）
+name: 编译 ImmortalWrt x86_64 固件（预编译核心 · 精简协议组件版）
 
 on:
   repository_dispatch:
@@ -359,6 +358,203 @@ jobs:
             echo '- Cargo 保留 --locked，允许 CI 获取 crates；Honk/DAE 核心仍完全不编译。'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: 禁用 PassWall 与 PassWall2 的 Shadowsocks 系列组件
+        id: passwall_ss
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          cp .config logs/config.before-shadowsocks-filter
+          python3 - <<'PYSS'
+          from pathlib import Path
+          import os
+          import re
+
+          apps = ("luci-app-passwall", "luci-app-passwall2")
+          app_selected = {}
+          cfg = Path(".config")
+          original = cfg.read_text(encoding="utf-8", errors="replace")
+          lines = original.splitlines()
+
+          def value_of(symbol):
+              for line in lines:
+                  match = re.match(rf"^{re.escape(symbol)}=(y|m|n)$", line)
+                  if match:
+                      return match.group(1)
+              return "n"
+
+          for app in apps:
+              app_selected[app] = value_of(f"CONFIG_PACKAGE_{app}") in ("y", "m")
+
+          # 只扫描 PassWall LuCI 包本身的 Kconfig，不扫描其余代理组件，
+          # 从上游 config block 中读取 Shadowsocks 选项及其 select 包名。
+          makefiles = {app: [] for app in apps}
+          seen = set()
+          for root in (Path("feeds"), Path("package")):
+              if not root.exists():
+                  continue
+              for app in apps:
+                  for path in root.rglob("Makefile"):
+                      if path.parent.name != app or not path.is_file():
+                          continue
+                      resolved = path.resolve()
+                      if resolved in seen:
+                          continue
+                      seen.add(resolved)
+                      makefiles[app].append(path)
+
+          missing = [app for app in apps if app_selected[app] and not makefiles[app]]
+          if missing:
+              raise SystemExit(
+                  "配置选择了 PassWall 应用，但没有找到对应 Makefile，无法保证禁用 Shadowsocks 组件："
+                  + ", ".join(missing)
+              )
+
+          feature_symbols = set()
+          selected_packages = set()
+          pkg_pattern = re.compile(r"(?m)^\s*PKG_NAME\s*:?=\s*([^\s#]+)")
+          block_pattern = re.compile(
+              r"(?ms)^[ \t]*config[ \t]+PACKAGE_\$\(PKG_NAME\)_([A-Za-z0-9_]+)[ \t]*\n"
+              r"(.*?)(?=^[ \t]*(?:config[ \t]+|endmenu\b|endchoice\b)|\Z)"
+          )
+          select_pattern = re.compile(r"(?m)^[ \t]*select[ \t]+PACKAGE_([A-Za-z0-9_.+\-]+)")
+
+          for app, paths in makefiles.items():
+              for makefile in paths:
+                  content = makefile.read_text(encoding="utf-8", errors="replace")
+                  pkg_match = pkg_pattern.search(content)
+                  pkg_name = pkg_match.group(1).strip() if pkg_match else app
+                  if pkg_name != app:
+                      raise SystemExit(f"{makefile}: PKG_NAME={pkg_name} 与目录包名 {app} 不一致。")
+                  for match in block_pattern.finditer(content):
+                      suffix, body = match.groups()
+                      block_text = (suffix + "\n" + body).lower()
+                      # 包括 Shadowsocks/SS-Rust、ShadowsocksR，以及明确标注为
+                      # Shadowsocks Plugin 的 Simple-Obfs、V2ray-Plugin、Xray-Plugin。
+                      if "shadowsocks" not in block_text:
+                          continue
+                      feature_symbols.add(f"CONFIG_PACKAGE_{pkg_name}_{suffix}")
+                      selected_packages.update(select_pattern.findall(body))
+
+          # 兼容不同 PassWall fork 中已经写入 .config 的直接包选择。
+          # 不把 xray-core、sing-box、hysteria、naiveproxy、geodata 等其他协议误判为 SS。
+          known_ss_packages = {
+              "shadowsocks-rust", "shadowsocks-rust-sslocal", "shadowsocks-rust-ssserver",
+              "shadowsocks-libev", "shadowsocks-libev-ss-local", "shadowsocks-libev-ss-redir",
+              "shadowsocks-libev-ss-server", "shadowsocksr-libev",
+              "shadowsocksr-libev-ssr-local", "shadowsocksr-libev-ssr-redir",
+              "shadowsocksr-libev-ssr-server", "simple-obfs", "simple-obfs-client",
+              "v2ray-plugin", "xray-plugin",
+          }
+          for line in lines:
+              match = re.match(r"^CONFIG_PACKAGE_([^=]+)=(?:y|m)$", line)
+              if not match:
+                  continue
+              package = match.group(1)
+              low = package.lower()
+              if package in known_ss_packages or (
+                  not low.startswith("luci-app-") and
+                  ("shadowsocks" in low or "shadowsocksr" in low or low in {
+                      "simple-obfs", "simple-obfs-client", "v2ray-plugin", "xray-plugin"
+                  })
+              ):
+                  selected_packages.add(package)
+
+          # 兜底收集旧版/分支版中已存在于 .config 的组件开关。
+          known_suffixes = (
+              "INCLUDE_Shadowsocks_Rust_Client", "INCLUDE_Shadowsocks_Rust_Server",
+              "INCLUDE_ShadowsocksR_Libev_Client", "INCLUDE_ShadowsocksR_Libev_Server",
+              "INCLUDE_Shadowsocks_Libev_Client", "INCLUDE_Shadowsocks_Libev_Server",
+              "INCLUDE_Simple_Obfs", "INCLUDE_V2ray_Plugin", "INCLUDE_Xray_Plugin",
+          )
+          current = set(lines)
+          for app in apps:
+              for suffix in known_suffixes:
+                  symbol = f"CONFIG_PACKAGE_{app}_{suffix}"
+                  if symbol + "=y" in current or symbol + "=m" in current or f"# {symbol} is not set" in current:
+                      feature_symbols.add(symbol)
+
+          def set_disabled(symbol):
+              global lines
+              negative = f"# {symbol} is not set"
+              pattern = re.compile(rf"^(?:{re.escape(symbol)}=.*|{re.escape(negative)})$")
+              result = []
+              inserted = False
+              for line in lines:
+                  if pattern.match(line):
+                      if not inserted:
+                          result.append(negative)
+                          inserted = True
+                  else:
+                      result.append(line)
+              if not inserted:
+                  result.append(negative)
+              lines = result
+
+          # 先关掉 PassWall / PassWall2 菜单项，再关掉它们 select 出来的核心包。
+          for symbol in sorted(feature_symbols):
+              set_disabled(symbol)
+          for package in sorted(selected_packages):
+              set_disabled(f"CONFIG_PACKAGE_{package}")
+
+          cfg.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          Path("logs/passwall-shadowsocks-features.list").write_text(
+              "".join(f"{item}\n" for item in sorted(feature_symbols)), encoding="utf-8"
+          )
+          Path("logs/passwall-shadowsocks-packages.list").write_text(
+              "".join(f"{item}\n" for item in sorted(selected_packages)), encoding="utf-8"
+          )
+
+          before_enabled = []
+          original_lines = original.splitlines()
+          for symbol in sorted(feature_symbols):
+              if any(re.match(rf"^{re.escape(symbol)}=(?:y|m)$", line) for line in original_lines):
+                  before_enabled.append(next(line for line in original_lines if re.match(rf"^{re.escape(symbol)}=(?:y|m)$", line)))
+          for package in sorted(selected_packages):
+              symbol = f"CONFIG_PACKAGE_{package}"
+              if any(re.match(rf"^{re.escape(symbol)}=(?:y|m)$", line) for line in original_lines):
+                  before_enabled.append(next(line for line in original_lines if re.match(rf"^{re.escape(symbol)}=(?:y|m)$", line)))
+          report = [
+              "PassWall / PassWall2 Shadowsocks 组件配置清理结果",
+              f"识别的 PassWall Makefile：{sum(map(len, makefiles.values()))}",
+              f"禁用的功能开关：{len(feature_symbols)}",
+              f"禁用的核心/插件包：{len(selected_packages)}",
+              "",
+              "此前处于 y/m 的相关配置：",
+              *(before_enabled or ["（无）"]),
+              "",
+              "禁用的 Kconfig 功能开关：",
+              *(sorted(feature_symbols) or ["（无）"]),
+              "",
+              "禁用的包：",
+              *(sorted(selected_packages) or ["（无）"]),
+          ]
+          Path("logs/passwall-shadowsocks-disabled.log").write_text(
+              "\n".join(report) + "\n", encoding="utf-8"
+          )
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              output.write(f"feature_count={len(feature_symbols)}\n")
+              output.write(f"package_count={len(selected_packages)}\n")
+              output.write("passwall_selected=" + str(app_selected["luci-app-passwall"]).lower() + "\n")
+              output.write("passwall2_selected=" + str(app_selected["luci-app-passwall2"]).lower() + "\n")
+
+          print("\n".join(report))
+          if not feature_symbols:
+              print("提示：当前 feeds 未发现 PassWall Shadowsocks Kconfig 选项；仍已扫描并清理 .config 中直接选中的 SS 包。")
+          PYSS
+
+          cat logs/passwall-shadowsocks-disabled.log
+          {
+            echo '### PassWall / PassWall2 Shadowsocks 组件剔除'
+            echo '- 保留 PassWall 和 PassWall2 LuCI 应用本身。'
+            echo '- 禁用 Shadowsocks-Rust、ShadowsocksR、Shadowsocks-Libev 及其对应客户端/服务端选项。'
+            echo '- 禁用标注为 Shadowsocks 插件的 Simple-Obfs、V2ray-Plugin、Xray-Plugin。'
+            echo '- 不禁用 Xray Core、Sing-Box、Hysteria、NaiveProxy、Shadow-TLS、V2ray GeoData 等独立组件。'
+            echo '- 不再为 PassWall 的 shadowsocks-rust 执行 Cargo Makefile 补丁或依赖下载。'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: 选择代理组件并生成最终配置
         id: config
         working-directory: /mnt/workdir/openwrt
@@ -477,6 +673,31 @@ jobs:
           grep -q '^CONFIG_HAVE_DOT_CONFIG=y$' .config || {
             echo '错误：make defconfig 未生成有效配置。' >&2; exit 1;
           }
+          # Kconfig 可能因其他包的 select 重新启用某个组件；最终配置必须再次核验。
+          python3 - <<'PYVERIFYSS'
+          from pathlib import Path
+          import re
+
+          feature_file = Path("logs/passwall-shadowsocks-features.list")
+          package_file = Path("logs/passwall-shadowsocks-packages.list")
+          disabled = []
+          for path in (feature_file, package_file):
+              if path.is_file():
+                  disabled.extend(line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
+          config = Path(".config").read_text(encoding="utf-8", errors="replace").splitlines()
+          active = []
+          for symbol in disabled:
+              if any(re.match(rf"^{re.escape(symbol)}=(?:y|m)$", line) for line in config):
+                  active.append(symbol)
+          if active:
+              print("以下 Shadowsocks 组件在 make defconfig 后仍被选中：")
+              print("\n".join("  - " + item for item in active))
+              raise SystemExit("PassWall Shadowsocks 清理未生效；拒绝继续构建，以免编译已淘汰的组件。")
+          print(f"最终 .config 已验证：{len(disabled)} 个 PassWall Shadowsocks 功能/包符号均未启用。")
+          PYVERIFYSS
+          SS_FEATURE_COUNT="$(wc -l < logs/passwall-shadowsocks-features.list | tr -d ' ')"
+          SS_PACKAGE_COUNT="$(wc -l < logs/passwall-shadowsocks-packages.list | tr -d ' ')"
+          SS_DISABLED_SUMMARY="已禁用 ${SS_FEATURE_COUNT} 个 PassWall/PassWall2 功能开关及 ${SS_PACKAGE_COUNT} 个 Shadowsocks 核心/插件包"
 
           if [[ "$HONK_MODE" == openwrt-honk ]]; then
             grep -q '^CONFIG_PACKAGE_luci-app-honk=y$' .config || {
@@ -541,6 +762,7 @@ jobs:
             echo "flowcone_enabled=$FLOWCONE_ENABLED"
             echo "quickfile_enabled=$QUICKFILE_ENABLED"
             echo "kernel_patchver=${KERNEL_PATCHVER:-unknown}"
+            echo "passwall_ss_disabled=$SS_DISABLED_SUMMARY"
           } >> "$GITHUB_OUTPUT"
           {
             echo '### 组件选择'
@@ -548,6 +770,7 @@ jobs:
             echo "- Honk 核心：\`$HONK_ENABLED\`"
             echo "- DAE 核心：\`$DAE_ENABLED\`"
             echo "- FlowCone：\`$FLOWCONE_ENABLED\`"
+            echo "- PassWall / PassWall2 Shadowsocks：`$SS_DISABLED_SUMMARY`"
             echo "- x86 内核系列：\`${KERNEL_PATCHVER:-未检测}\`"
             echo '- Honk / DAE 核心使用上游预编译文件，不安装核心专用 Rust nightly、Zig、bpf-linker、cargo-zigbuild 或 Go 工具链。'
             echo '- QuickFile 如被选择，使用 ImmortalWrt 内置预编译 Rust host 工具链；不依赖 packages feed 的 rust/host。'
@@ -955,6 +1178,7 @@ jobs:
           HONK_ENABLED: ${{ steps.config.outputs.honk_enabled }}
           DAE_ENABLED: ${{ steps.config.outputs.dae_enabled }}
           FLOWCONE_ENABLED: ${{ steps.config.outputs.flowcone_enabled }}
+          PASSWALL_SS_DISABLED: ${{ steps.config.outputs.passwall_ss_disabled }}
           OPENWRT_HONK_REPO_COMMIT: ${{ steps.sources.outputs.openwrt_honk_commit }}
           DAEUNIVERSE_REPO_COMMIT: ${{ steps.sources.outputs.daeuniverse_commit }}
           OPENWRT_HONK_CORE_COMMIT: ${{ steps.download.outputs.openwrt_honk_core_commit }}
@@ -1002,6 +1226,7 @@ jobs:
           | Honk 核心 | ${HONK_ENABLED} |
           | DAE 核心 | ${DAE_ENABLED} |
           | FlowCone | ${FLOWCONE_ENABLED} |
+          | PassWall / PassWall2 Shadowsocks 组件 | ${PASSWALL_SS_DISABLED} |
           | QuickFile | ${{ steps.config.outputs.quickfile_enabled || '未选择' }} |
           | QuickFile Rust 工具链 | ImmortalWrt 内置预编译 host 工具链（按需） |
           | openwrt-honk 仓库提交 | ${OPENWRT_HONK_REPO_COMMIT:-未使用} |
@@ -1054,6 +1279,7 @@ jobs:
             echo "- 源码提交：\`$SOURCE_SHORT\`"
             echo '- 已生成 SHA256SUMS，且 Release 文件名（忽略大小写）唯一。'
             echo '- Honk / DAE 核心均来自上游预编译文件。'
+            echo "- PassWall / PassWall2 Shadowsocks 组件：${PASSWALL_SS_DISABLED}。"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 上传固件构建产物
@@ -1075,6 +1301,7 @@ jobs:
           HONK_ENABLED: ${{ steps.config.outputs.honk_enabled }}
           DAE_ENABLED: ${{ steps.config.outputs.dae_enabled }}
           FLOWCONE_ENABLED: ${{ steps.config.outputs.flowcone_enabled }}
+          PASSWALL_SS_DISABLED: ${{ steps.config.outputs.passwall_ss_disabled }}
           OPENWRT_HONK_REPO_COMMIT: ${{ steps.sources.outputs.openwrt_honk_commit }}
           DAEUNIVERSE_REPO_COMMIT: ${{ steps.sources.outputs.daeuniverse_commit }}
           OPENWRT_HONK_CORE_COMMIT: ${{ steps.download.outputs.openwrt_honk_core_commit }}
@@ -1105,6 +1332,7 @@ jobs:
           | Honk 核心 | ${HONK_ENABLED} |
           | DAE 核心 | ${DAE_ENABLED} |
           | FlowCone | ${FLOWCONE_ENABLED} |
+          | PassWall / PassWall2 Shadowsocks 组件 | ${PASSWALL_SS_DISABLED} |
           | openwrt-honk 仓库提交 | ${OPENWRT_HONK_REPO_COMMIT:-未使用} |
           | openwrt-honk 核心提交 | ${OPENWRT_HONK_CORE_COMMIT:-未使用} |
           | openwrt-honk 预编译归档 | ${OPENWRT_HONK_CORE_ARCHIVE:-未使用} |
@@ -1125,6 +1353,7 @@ jobs:
           - 本次不安装 Honk/DAE 专用 Rust nightly、Zig、bpf-linker、cargo-zigbuild 或 Go 工具链，也不从这两个核心的源码编译二进制。
           - QuickFile 如被选择，使用 ImmortalWrt 自带的带哈希预编译 Rust host 工具链；libstd-rust 仍按 target package 规则构建。
           - FlowCone 如被选择，仍按需安装 stable Rust；该工具链与 Honk/DAE 无关。
+          - PassWall / PassWall2 保留 LuCI 界面，但禁用 Shadowsocks、ShadowsocksR、Shadowsocks-Libev 和专用插件；不再构建 shadowsocks-rust。
 
           固件文件请使用随附 `SHA256SUMS` 校验。构建配置见 `config.build`。
           EOF
