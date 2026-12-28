@@ -1,9 +1,10 @@
-# ImmortalWrt x86_64 固件构建工作流 V12
-# Honk / DAE 核心全部使用上游已发布的预编译二进制；本工作流不编译这两个核心。
+# ImmortalWrt x86_64 固件构建工作流 V14
+# Honk / DAE 核心使用上游预编译二进制；QuickFile 使用 ImmortalWrt 内置 Rust 工具链。
+# QuickFile：适配 ImmortalWrt 当前 include/rust-package.mk，不再依赖已移除的 feeds/packages/lang/rust。
 # kenzok8/openwrt-honk：由上游 honk/Makefile 下载带 PKG_HASH 的预编译归档。
 # QiuSimons/luci-app-daeuniverse：从上游最新 Release 下载匹配版本的 x86_64 APK/IPK，提取核心后仅打包。
 
-name: 编译 ImmortalWrt x86_64 固件（预编译核心版）
+name: 编译 ImmortalWrt x86_64 固件（预编译核心版 · Rust feed 兼容修复）
 
 on:
   repository_dispatch:
@@ -113,6 +114,7 @@ jobs:
           path: |
             /mnt/workdir/openwrt/dl
             /mnt/workdir/openwrt/.ccache
+            /mnt/workdir/openwrt/staging_dir/hostpkg/cargo
           key: ${{ runner.os }}-immortalwrt-prebuilt-${{ env.REPO_BRANCH }}-${{ hashFiles('feeds.conf.default', '.config-imm-x86', 'diy-part1.sh', 'diy-imm-x86.sh') }}
           restore-keys: |
             ${{ runner.os }}-immortalwrt-prebuilt-${{ env.REPO_BRANCH }}-
@@ -214,8 +216,23 @@ jobs:
           )
           cifs = "feeds/luci/applications/luci-app-cifs-mount/root/etc/init.d/cifs"
           result, removed, guarded = [], [], False
+          skipping_old_rust_patch = False
+          rust_patch_removed = False
+          rust_patch_end = "feeds/packages/lang/rust/Makefile > tmpfile && mv tmpfile feeds/packages/lang/rust/Makefile"
           for line in src.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True):
               stripped = line.lstrip()
+
+              # 当前 ImmortalWrt master 已将 Rust 构建宏迁移到 include/，
+              # 不再提供 feeds/packages/lang/rust。移除 DIY 脚本中旧路径的 sed/awk 补丁。
+              if not skipping_old_rust_patch and "修复rust编译错误" in line:
+                  skipping_old_rust_patch = True
+                  rust_patch_removed = True
+                  continue
+              if skipping_old_rust_patch:
+                  if rust_patch_end in line:
+                      skipping_old_rust_patch = False
+                  continue
+
               if not stripped.startswith("#") and "git clone" in line:
                   match = next((repo for repo, path in targets if repo in line and path in line), None)
                   if match:
@@ -232,13 +249,115 @@ jobs:
                   guarded = True
                   continue
               result.append(line)
+          if skipping_old_rust_patch:
+              raise SystemExit("DIY 脚本中的旧 Rust 补丁块没有找到结束标记，拒绝生成不完整脚本。")
+          active_legacy_rust = [
+              line.rstrip() for line in result
+              if "feeds/packages/lang/rust/Makefile" in line and not line.lstrip().startswith("#")
+          ]
+          if active_legacy_rust:
+              raise SystemExit(
+                  "DIY 脚本仍包含指向已移除 feeds/packages/lang/rust 的有效命令；"
+                  "请更新 DIY 脚本，避免执行旧 Rust feed 补丁。\n" + "\n".join(active_legacy_rust)
+              )
           dst.write_text("".join(result), encoding="utf-8")
           print("已生成本次运行专用 DIY 脚本：")
           for repo, _ in targets:
               print(f"  - {repo}: {'已去除重复 clone' if repo in removed else '未发现重复 clone'}")
           print(f"  - CIFS 旧路径：{'已增加存在性判断' if guarded else '无需修改'}")
+          print(f"  - 旧版 feeds/packages/lang/rust 补丁：{'已移除，改用 ImmortalWrt 内置 Rust 工具链' if rust_patch_removed else '源脚本中不存在，无需处理'}")
           PYDIY
           bash "$RUNNER_TEMP/diy-imm-x86.sh"
+
+      - name: 适配 QuickFile 到 ImmortalWrt 内置 Rust 构建系统
+        id: quickfile_rust
+        working-directory: /mnt/workdir/openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! grep -Eq '^(CONFIG_PACKAGE_quickfile|CONFIG_PACKAGE_luci-app-quickfile)=(y|m)$' .config; then
+            echo '未选择 QuickFile，跳过 Rust 工具链适配。'
+            echo 'quickfile_enabled=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          QF_MAKEFILE='package/deng/luci-app-quickfile/quickfile/Makefile'
+          [[ -f "$QF_MAKEFILE" ]] || {
+            echo "错误：已选择 QuickFile，但缺少 $QF_MAKEFILE。" >&2
+            exit 1
+          }
+
+          # ImmortalWrt master 已将 Rust 宏和工具链迁入源码树，不再依赖 packages feed 的 rust/host。
+          for required in include/rust-package.mk include/rust-values.mk \
+            tools/rust/Makefile package/libs/libstd-rust/Makefile config/check-rust-prebuilt.sh; do
+            [[ -f "$required" ]] || {
+              echo "错误：当前 ImmortalWrt 源码缺少内置 Rust 构建文件：$required。" >&2
+              exit 1
+            }
+          done
+
+          RUST_PREBUILT_SUPPORTED="$(sh config/check-rust-prebuilt.sh)"
+          [[ "$RUST_PREBUILT_SUPPORTED" == 'y' ]] || {
+            echo '错误：当前 Runner 没有 ImmortalWrt 已锁定的预编译 Rust 工具链。' >&2
+            echo '为避免退回耗时且不稳定的 Rust 源码编译，本次构建停止。' >&2
+            exit 1
+          }
+
+          python3 - "$QF_MAKEFILE" <<'PYQF'
+          from pathlib import Path
+          import re, sys
+
+          path = Path(sys.argv[1])
+          text = path.read_text(encoding="utf-8")
+
+          old_include = "include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk"
+          new_include = "include $(INCLUDE_DIR)/rust-package.mk"
+          if old_include in text:
+              text = text.replace(old_include, new_include, 1)
+          elif not re.search(r"^\s*include \$\(INCLUDE_DIR\)/rust-package\.mk\s*$", text, re.M):
+              raise SystemExit("QuickFile Makefile 未找到可识别的 Rust 宏 include 行，拒绝盲目修改。")
+
+          # 旧 feed 中的 rust/host 包已由 ImmortalWrt tools/rust + libstd-rust 替代。
+          text, removed = re.subn(r"^PKG_BUILD_DEPENDS\s*:?=\s*rust/host\s*\n", "", text, count=1, flags=re.M)
+          if removed == 0 and re.search(r"^PKG_BUILD_DEPENDS.*rust/host", text, re.M):
+              raise SystemExit("QuickFile 存在非标准 rust/host 依赖写法，拒绝自动删除。")
+
+          old_dep = "DEPENDS:=$(RUST_ARCH_DEPENDS) +liblzma"
+          new_dep = "DEPENDS:=$(RUST_PKG_DEPENDS) +liblzma"
+          if old_dep in text:
+              text = text.replace(old_dep, new_dep, 1)
+          elif new_dep not in text:
+              raise SystemExit("QuickFile 的 Rust 运行依赖行与预期不符，无法安全迁移到 RUST_PKG_DEPENDS。")
+
+          cargo_marker = "CARGO_PKG_ARGS:=--locked"
+          if cargo_marker not in text:
+              # 新版 Rust helper 默认离线构建，QuickFile 上游源码包未声明 vendor 目录时，
+              # 保留 Cargo.lock 锁定，但允许 Cargo 在 CI 中下载 crates。
+              text = text.replace(new_include, new_include + "\n\n# CI 在线获取 Cargo 依赖；Cargo.lock 仍然锁定版本。\n" + cargo_marker, 1)
+
+          if "$(TOPDIR)/feeds/packages/lang/rust/rust-package.mk" in text or "rust/host" in text:
+              raise SystemExit("QuickFile 迁移后仍残留旧 Rust feed 引用。")
+          if "$(INCLUDE_DIR)/rust-package.mk" not in text:
+              raise SystemExit("QuickFile 未成功切换到 ImmortalWrt 内置 Rust 宏。")
+
+          path.write_text(text, encoding="utf-8")
+          print("QuickFile Makefile 已适配 ImmortalWrt 内置 Rust 构建系统：")
+          print("  - include/rust-package.mk")
+          print("  - 移除旧 rust/host feed 依赖，由 libstd-rust 提供构建依赖")
+          print("  - RUST_PKG_DEPENDS 管理架构及运行时依赖")
+          print("  - Cargo 使用 --locked，允许 CI 下载 crates")
+          PYQF
+
+          grep -Fq 'include $(INCLUDE_DIR)/rust-package.mk' "$QF_MAKEFILE"
+          ! grep -Eq 'feeds/packages/lang/rust|rust/host' "$QF_MAKEFILE"
+          echo 'quickfile_enabled=true' >> "$GITHUB_OUTPUT"
+          {
+            echo '### QuickFile Rust 构建适配'
+            echo '- 已改用 ImmortalWrt 内置 include/rust-package.mk。'
+            echo '- 使用 tools/rust 官方预编译 host Rust 工具链，不再引用 packages feed 的 rust/host。'
+            echo '- 目标 Rust 标准库仍由 OpenWrt 的 libstd-rust 正常构建；不编译 rustc host 工具链。'
+            echo '- Cargo 保留 --locked，允许 CI 获取 crates；Honk/DAE 核心仍完全不编译。'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 选择代理组件并生成最终配置
         id: config
@@ -334,6 +453,22 @@ jobs:
           fi
 
           set_config CONFIG_CCACHE y
+
+          # QuickFile 使用 ImmortalWrt 主线内置 Rust 工具链。
+          # 让 Kconfig 根据 HOST_HAS_PREBUILT_RUST 选择官方带哈希的预编译 host 工具链，
+          # 不手动伪造隐藏配置，也不从源码构建 rustc。
+          QUICKFILE_ENABLED=false
+          if enabled CONFIG_PACKAGE_quickfile || enabled CONFIG_PACKAGE_luci-app-quickfile; then
+            QUICKFILE_ENABLED=true
+            [[ "$(sh config/check-rust-prebuilt.sh)" == 'y' ]] || {
+              echo '错误：当前 Runner 不在 ImmortalWrt 预编译 Rust 工具链支持列表中。' >&2
+              exit 1
+            }
+            # 设置 Kconfig 的公开 choice 项，而不是直接写入 USE_RUST_* 隐藏派生符号。
+            set_config CONFIG_RUST_TOOLCHAIN_PREBUILT y
+            echo 'QuickFile 已选择：指定 ImmortalWrt 官方预编译 Rust host 工具链。'
+          fi
+
           RECURSIVE_DEP_IS_ERROR=0 make defconfig > logs/make-defconfig.log 2>&1 || {
             echo '错误：make defconfig 失败，完整日志如下：' >&2
             cat logs/make-defconfig.log >&2
@@ -377,6 +512,22 @@ jobs:
           grep -q '^CONFIG_CCACHE=y$' .config || {
             echo '错误：CONFIG_CCACHE 未保留。' >&2; exit 1;
           }
+          if [[ "$QUICKFILE_ENABLED" == true ]]; then
+            grep -q '^CONFIG_USE_RUST_TOOLCHAIN=y$' .config || {
+              echo '错误：QuickFile 已选择，但 ImmortalWrt Rust 工具链未启用。' >&2; exit 1;
+            }
+            grep -q '^CONFIG_USE_RUST_PREBUILT=y$' .config || {
+              echo '错误：QuickFile 已选择，但预编译 Rust host 工具链模式未保留。' >&2; exit 1;
+            }
+            if grep -q '^CONFIG_RUST_TOOLCHAIN_BUILD=y$' .config; then
+              echo '错误：Kconfig 选择了 Rust 源码构建模式，而不是预编译工具链。' >&2
+              exit 1
+            fi
+            if grep -q '^CONFIG_USE_RUST_BUILD=y$' .config; then
+              echo '错误：拒绝从源码编译 rustc；QuickFile 应使用预编译 Rust host 工具链。' >&2
+              exit 1
+            fi
+          fi
 
           FLOWCONE_ENABLED=false
           if grep -Eq '^CONFIG_PACKAGE_(flowcone|luci-app-flowcone)=(y|m)$' .config; then
@@ -388,6 +539,7 @@ jobs:
             echo "honk_enabled=$HONK_ENABLED"
             echo "dae_enabled=$DAE_ENABLED"
             echo "flowcone_enabled=$FLOWCONE_ENABLED"
+            echo "quickfile_enabled=$QUICKFILE_ENABLED"
             echo "kernel_patchver=${KERNEL_PATCHVER:-unknown}"
           } >> "$GITHUB_OUTPUT"
           {
@@ -398,6 +550,7 @@ jobs:
             echo "- FlowCone：\`$FLOWCONE_ENABLED\`"
             echo "- x86 内核系列：\`${KERNEL_PATCHVER:-未检测}\`"
             echo '- Honk / DAE 核心使用上游预编译文件，不安装核心专用 Rust nightly、Zig、bpf-linker、cargo-zigbuild 或 Go 工具链。'
+            echo '- QuickFile 如被选择，使用 ImmortalWrt 内置预编译 Rust host 工具链；不依赖 packages feed 的 rust/host。'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 解析 DAEUniverse 上游预编译核心版本
@@ -759,6 +912,9 @@ jobs:
         id: compile
         working-directory: /mnt/workdir/openwrt
         shell: bash
+        env:
+          CARGO_NET_RETRY: '5'
+          CARGO_HTTP_TIMEOUT: '600'
         run: |
           set -euo pipefail
           JOBS="$(nproc)"
@@ -846,6 +1002,8 @@ jobs:
           | Honk 核心 | ${HONK_ENABLED} |
           | DAE 核心 | ${DAE_ENABLED} |
           | FlowCone | ${FLOWCONE_ENABLED} |
+          | QuickFile | ${{ steps.config.outputs.quickfile_enabled || '未选择' }} |
+          | QuickFile Rust 工具链 | ImmortalWrt 内置预编译 host 工具链（按需） |
           | openwrt-honk 仓库提交 | ${OPENWRT_HONK_REPO_COMMIT:-未使用} |
           | openwrt-honk 核心提交 | ${OPENWRT_HONK_CORE_COMMIT:-未使用} |
           | openwrt-honk 核心归档 | ${OPENWRT_HONK_CORE_ARCHIVE:-未使用} |
@@ -965,6 +1123,7 @@ jobs:
           - `luci-app-daeuniverse`：从 QiuSimons/luci-app-daeuniverse 最近的正式 Release 中，分别查找与本地 Honk/DAE 包版本、x86_64 和 OpenWrt 24.10 系列匹配的 IPK；验证 GitHub SHA-256 后只提取静态核心。
           - DAEUniverse 的 honk/dae 包 Makefile 在本次工作目录中改为仅安装预编译核心，不调用 build_honk_core.sh 或 build_dae_core.sh。
           - 本次不安装 Honk/DAE 专用 Rust nightly、Zig、bpf-linker、cargo-zigbuild 或 Go 工具链，也不从这两个核心的源码编译二进制。
+          - QuickFile 如被选择，使用 ImmortalWrt 自带的带哈希预编译 Rust host 工具链；libstd-rust 仍按 target package 规则构建。
           - FlowCone 如被选择，仍按需安装 stable Rust；该工具链与 Honk/DAE 无关。
 
           固件文件请使用随附 `SHA256SUMS` 校验。构建配置见 `config.build`。
