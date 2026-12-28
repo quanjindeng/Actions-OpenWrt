@@ -1,14 +1,15 @@
-# ImmortalWrt x86_64 固件编译工作流（双 Honk 上游构建修正版 V9）
-# 自动识别 luci-app-honk / luci-app-daeuniverse；分别调用各自上游锁定的 Honk 构建环境。
-# 修复 cargo-zigbuild 版本检测；避免 DIY 重复克隆与过时 CIFS 修改；按选择构建核心。
+# ImmortalWrt x86_64 固件构建工作流 V10
+# Honk / DAE 核心全部使用上游已发布的预编译二进制；本工作流不编译这两个核心。
+# kenzok8/openwrt-honk：由上游 honk/Makefile 下载带 PKG_HASH 的预编译归档。
+# QiuSimons/luci-app-daeuniverse：从上游最新 Release 下载匹配版本的 x86_64 APK/IPK，提取核心后仅打包。
 
-name: 编译 ImmortalWrt x86_64 固件
+name: 编译 ImmortalWrt x86_64 固件（预编译核心版）
 
 on:
   repository_dispatch:
   workflow_dispatch:
   schedule:
-    - cron: '0 16 4,9,14,19,24,28,31 * *'
+    - cron: '0 16 4,9,14,19,24,28 * *'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -16,7 +17,6 @@ concurrency:
 
 permissions:
   contents: write
-  actions: write
 
 env:
   REPO_URL: https://github.com/immortalwrt/immortalwrt
@@ -28,27 +28,22 @@ env:
   UPLOAD_FIRMWARE: 'true'
   UPLOAD_RELEASE: 'true'
   TZ: Asia/Shanghai
-  # 按所选核心 go.mod 安装准确版本；禁止在构建期间隐式下载/切换 Go 工具链。
-  GOTOOLCHAIN: local
-  # 选择 luci-app-daeuniverse 时默认同时构建两个核心；可在此改为 'false'。
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
   DAEU_WITH_HONK_DEFAULT: 'true'
   DAEU_WITH_DAE_DEFAULT: 'true'
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
   CCACHE_DIR: /mnt/workdir/openwrt/.ccache
   CCACHE_MAXSIZE: 5G
   CCACHE_COMPRESS: 'true'
   CCACHE_COMPRESSLEVEL: '6'
-  KEEP_WORKFLOW_RUNS: '3'
-  WORKFLOW_RETENTION_DAYS: '1'
 
 jobs:
   build:
-    name: 固件编译 · x86_64
+    name: 固件构建 · x86_64 · 预编译核心
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     steps:
-      - name: 准备编译工作目录
+      - name: 准备构建目录
         shell: bash
         run: |
           set -euo pipefail
@@ -68,26 +63,28 @@ jobs:
           remove-codeql: 'true'
           remove-docker-images: 'true'
 
-      - name: 检出构建脚本与配置
+      - name: 检出构建配置
         uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
-      - name: 显示 Runner 环境信息
+      - name: 显示 Runner 信息
         shell: bash
         run: |
           set -euo pipefail
-          echo '## Runner 运行环境' >> "$GITHUB_STEP_SUMMARY"
-          echo '```text' >> "$GITHUB_STEP_SUMMARY"
-          printf '处理器：'; nproc
-          lscpu | grep -E 'Model name|CPU\(s\)|Thread|Core|Socket' | head -n 8
-          printf '\n内存：\n'
-          free -h
-          printf '\n磁盘：\n'
-          df -hT
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo '## Runner 环境'
+            echo '```text'
+            printf 'CPU：'; nproc
+            lscpu | grep -E 'Model name|CPU\(s\)|Thread|Core|Socket' | head -n 8 || true
+            echo
+            free -h
+            echo
+            df -hT /mnt/workdir
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 安装主机编译依赖
+      - name: 安装 OpenWrt 基础构建依赖
         shell: bash
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -95,20 +92,12 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
-            build-essential bzip2 ccache clang cmake cpio curl \
-            device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
-            g++-multilib git gh jq libgnutls28-dev gperf haveged help2man intltool \
-            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
-            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
-            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm \
-            llvm-dev libclang-dev lrzsz mkisofs msmtp nano ninja-build \
-            7zip patch pkgconf python3 python3-pip python3-ply dwarves \
-            python3-docutils python3-pyelftools qemu-utils re2c ripgrep rsync scons \
-            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip \
-            vim wget xmlto xxd zlib1g-dev zstd file
+            binutils build-essential bison ccache curl file flex gawk gettext git \
+            gcc-multilib g++-multilib jq libelf-dev libgnutls28-dev libncurses-dev \
+            libssl-dev libzstd-dev make patch python3 python3-setuptools rsync \
+            subversion swig time unzip wget zlib1g-dev zstd dwarves
 
-      - name: 克隆 ImmortalWrt 源码
+      - name: 克隆 ImmortalWrt
         shell: bash
         run: |
           set -euo pipefail
@@ -118,25 +107,17 @@ jobs:
           mkdir -p /mnt/workdir/openwrt/dl /mnt/workdir/openwrt/.ccache \
             /mnt/workdir/openwrt/logs
 
-      - name: 恢复源码下载与编译缓存
+      - name: 恢复下载与 C/C++ 编译缓存
         uses: actions/cache@v5
         with:
           path: |
             /mnt/workdir/openwrt/dl
             /mnt/workdir/openwrt/.ccache
-          key: ${{ runner.os }}-immortalwrt-${{ env.REPO_BRANCH }}-${{ hashFiles('feeds.conf.default', '.config-imm-x86', 'diy-part1.sh', 'diy-imm-x86.sh') }}
+          key: ${{ runner.os }}-immortalwrt-prebuilt-${{ env.REPO_BRANCH }}-${{ hashFiles('feeds.conf.default', '.config-imm-x86', 'diy-part1.sh', 'diy-imm-x86.sh') }}
           restore-keys: |
-            ${{ runner.os }}-immortalwrt-${{ env.REPO_BRANCH }}-
+            ${{ runner.os }}-immortalwrt-prebuilt-${{ env.REPO_BRANCH }}-
 
-      - name: 准备 Go 与 Cargo 缓存目录
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.cache/go-build" "$HOME/go/pkg/mod" \
-            "$HOME/.cargo/registry" "$HOME/.cargo/git"
-
-
-      - name: 配置自定义软件源
+      - name: 配置软件源并执行第一阶段 DIY
         working-directory: /mnt/workdir/openwrt
         shell: bash
         run: |
@@ -144,110 +125,68 @@ jobs:
           if [[ -f "$GITHUB_WORKSPACE/$FEEDS_CONF" ]]; then
             install -m 0644 "$GITHUB_WORKSPACE/$FEEDS_CONF" feeds.conf.default
           fi
-          if [[ ! -f "$GITHUB_WORKSPACE/$DIY_P1_SH" ]]; then
-            echo "缺少必需脚本： $DIY_P1_SH" >&2
-            exit 1
-          fi
+          [[ -f "$GITHUB_WORKSPACE/$DIY_P1_SH" ]] || {
+            echo "错误：缺少脚本 $DIY_P1_SH" >&2; exit 1;
+          }
           bash "$GITHUB_WORKSPACE/$DIY_P1_SH"
 
-      - name: 准备 Honk 两套上游软件源
-        id: honk_sources
+      - name: 获取第三方 LuCI 软件包源码
+        id: sources
         working-directory: /mnt/workdir/openwrt
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p package/deng
 
-          clone_or_check() {
+          clone_or_update() {
             local url="$1" branch="$2" dir="$3"
             if [[ -d "$dir/.git" ]]; then
               local origin
               origin="$(git -C "$dir" remote get-url origin)"
-              case "${origin%.git}" in
-                "${url%.git}") ;;
-                *)
-                  echo "错误：${dir} 已存在，但 origin 不匹配：${origin}" >&2
-                  exit 1
-                  ;;
-              esac
-              echo "复用已有源码：${dir}" >&2
+              [[ "${origin%.git}" == "${url%.git}" ]] || {
+                echo "错误：$dir 已存在但远端地址不匹配：$origin" >&2
+                exit 1
+              }
+              git -C "$dir" fetch --depth=1 origin "$branch"
+              git -C "$dir" checkout -q -B "$branch" FETCH_HEAD
+              git -C "$dir" reset --hard FETCH_HEAD
+              git -C "$dir" clean -ffd
             elif [[ -e "$dir" ]]; then
-              echo "错误：${dir} 已存在但不是 Git 仓库；为避免覆盖用户文件，停止构建。" >&2
+              echo "错误：$dir 已存在但不是 Git 仓库，拒绝覆盖。" >&2
               exit 1
             else
-              git clone --depth=1 --single-branch --branch "$branch" "$url" "$dir" >&2
+              git clone --depth=1 --single-branch --branch "$branch" "$url" "$dir"
             fi
             git -C "$dir" rev-parse HEAD
           }
 
-          OPENWRT_HONK_DIR="$PWD/package/deng/openwrt-honk"
-          DAEUNIVERSE_DIR="$PWD/package/deng/daeuniverse"
-          OPENWRT_HONK_COMMIT="$(clone_or_check https://github.com/kenzok8/openwrt-honk.git main "$OPENWRT_HONK_DIR")"
-          DAEUNIVERSE_COMMIT="$(clone_or_check https://github.com/QiuSimons/luci-app-daeuniverse.git master "$DAEUNIVERSE_DIR")"
+          OPENWRT_HONK_COMMIT="$(clone_or_update https://github.com/kenzok8/openwrt-honk.git main package/deng/openwrt-honk)"
+          DAEUNIVERSE_COMMIT="$(clone_or_update https://github.com/QiuSimons/luci-app-daeuniverse.git master package/deng/daeuniverse)"
 
-          # 上游构建入口发生变化时，先停止而不是回退到未经验证的手工编译方式。
-          test -f "$OPENWRT_HONK_DIR/ci/build-core.sh"
-          test -f "$OPENWRT_HONK_DIR/ci/pins.env"
-          test -f "$OPENWRT_HONK_DIR/ci/patches/honk-core-config-validate.patch"
-          test -f "$OPENWRT_HONK_DIR/scripts/check.sh"
-          test -f "$OPENWRT_HONK_DIR/honk/Makefile"
-          test -f "$OPENWRT_HONK_DIR/luci-app-honk/Makefile"
-          test -f "$DAEUNIVERSE_DIR/honk/Makefile"
-          test -f "$DAEUNIVERSE_DIR/honk/honk_toolchain.sh"
-          test -f "$DAEUNIVERSE_DIR/honk/build_honk_core.sh"
-          test -f "$DAEUNIVERSE_DIR/dae/Makefile"
-          test -f "$DAEUNIVERSE_DIR/dae/build_dae_core.sh"
-          test -f "$DAEUNIVERSE_DIR/luci-app-daeuniverse/Makefile"
+          test -f package/deng/openwrt-honk/honk/Makefile
+          test -f package/deng/openwrt-honk/luci-app-honk/Makefile
+          test -f package/deng/daeuniverse/honk/Makefile
+          test -f package/deng/daeuniverse/dae/Makefile
+          test -f package/deng/daeuniverse/luci-app-daeuniverse/Makefile
 
           echo "openwrt_honk_commit=$OPENWRT_HONK_COMMIT" >> "$GITHUB_OUTPUT"
           echo "daeuniverse_commit=$DAEUNIVERSE_COMMIT" >> "$GITHUB_OUTPUT"
           {
-            echo '### Honk 上游源码'
+            echo '### 第三方软件包源码'
             echo "- openwrt-honk：\`${OPENWRT_HONK_COMMIT:0:12}\`"
-            echo "- daeuniverse：\`${DAEUNIVERSE_COMMIT:0:12}\`"
-            echo '- 源码目录：`package/deng/openwrt-honk`、`package/deng/daeuniverse`'
+            echo "- luci-app-daeuniverse：\`${DAEUNIVERSE_COMMIT:0:12}\`"
+            echo '- Honk / DAE 核心均不在本工作流中从源码编译。'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 计算上游源码缓存标识
-        id: honk_cache_key
-        working-directory: /mnt/workdir/openwrt
-        shell: bash
-        run: |
-          set -euo pipefail
-          {
-            git -C package/deng/openwrt-honk rev-parse HEAD
-            git -C package/deng/daeuniverse rev-parse HEAD
-            sha256sum \
-              package/deng/openwrt-honk/ci/build-core.sh \
-              package/deng/openwrt-honk/ci/pins.env \
-              package/deng/openwrt-honk/ci/patches/honk-core-config-validate.patch \
-              package/deng/openwrt-honk/scripts/check.sh \
-              package/deng/openwrt-honk/honk/Makefile \
-              package/deng/openwrt-honk/luci-app-honk/Makefile \
-              package/deng/daeuniverse/honk/Makefile \
-              package/deng/daeuniverse/honk/honk_toolchain.sh \
-              package/deng/daeuniverse/honk/build_honk_core.sh \
-              package/deng/daeuniverse/dae/Makefile \
-              package/deng/daeuniverse/dae/build_dae_core.sh \
-              package/deng/daeuniverse/luci-app-daeuniverse/Makefile
-          } | sha256sum | awk '{print "key=" $1}' >> "$GITHUB_OUTPUT"
-
-
-      - name: 更新软件源
+      - name: 更新并安装 feeds
         working-directory: /mnt/workdir/openwrt
         shell: bash
         run: |
           set -euo pipefail
           ./scripts/feeds update -a 2>&1 | tee logs/feeds-update.log
-
-      - name: 安装软件源中的软件包定义
-        working-directory: /mnt/workdir/openwrt
-        shell: bash
-        run: |
-          set -euo pipefail
           ./scripts/feeds install -a 2>&1 | tee logs/feeds-install.log
 
-      - name: 加载自定义文件与固件配置
+      - name: 复制自定义文件并执行第二阶段 DIY
         working-directory: /mnt/workdir/openwrt
         shell: bash
         run: |
@@ -256,77 +195,52 @@ jobs:
             mkdir -p files
             rsync -a "$GITHUB_WORKSPACE/files/" files/
           fi
-          if [[ ! -f "$GITHUB_WORKSPACE/$CONFIG_FILE" ]]; then
-            echo "缺少必需配置文件： $CONFIG_FILE" >&2
-            exit 1
-          fi
-          if [[ ! -f "$GITHUB_WORKSPACE/$DIY_P2_SH" ]]; then
-            echo "缺少必需脚本： $DIY_P2_SH" >&2
-            exit 1
-          fi
+          [[ -f "$GITHUB_WORKSPACE/$CONFIG_FILE" ]] || {
+            echo "错误：缺少配置文件 $CONFIG_FILE" >&2; exit 1;
+          }
+          [[ -f "$GITHUB_WORKSPACE/$DIY_P2_SH" ]] || {
+            echo "错误：缺少脚本 $DIY_P2_SH" >&2; exit 1;
+          }
           install -m 0644 "$GITHUB_WORKSPACE/$CONFIG_FILE" .config
-          # 两个 Honk 仓库已在前置步骤克隆并校验；从用户 DIY 脚本副本中跳过重复 clone 行。
-          # 同时将旧 feed 中已不存在的 CIFS init 脚本修改改为存在性判断。
-          # 不修改仓库中的原始 diy 脚本，也不影响脚本内其他软件包的下载与配置。
-          OPENWRT_HONK_DIR="$PWD/package/deng/openwrt-honk"
-          DAEUNIVERSE_DIR="$PWD/package/deng/daeuniverse"
-          for repo_dir in "$OPENWRT_HONK_DIR" "$DAEUNIVERSE_DIR"; do
-            [[ -d "$repo_dir/.git" ]] || {
-              echo "错误：Honk 上游源码未准备完成：$repo_dir" >&2
-              exit 1
-            }
-          done
 
-          DIY_P2_EFFECTIVE="$RUNNER_TEMP/diy-imm-x86-idempotent.sh"
-          python3 - "$GITHUB_WORKSPACE/$DIY_P2_SH" "$DIY_P2_EFFECTIVE" <<'PYDIY'
+          # 已在上一步克隆两个仓库；仅在本次运行副本中去除 DIY 脚本的重复 clone 命令。
+          python3 - "$GITHUB_WORKSPACE/$DIY_P2_SH" "$RUNNER_TEMP/diy-imm-x86.sh" <<'PYDIY'
           from pathlib import Path
           import sys
-
-          source, destination = map(Path, sys.argv[1:])
+          src, dst = map(Path, sys.argv[1:])
           targets = (
               ("QiuSimons/luci-app-daeuniverse", "package/deng/daeuniverse"),
               ("kenzok8/openwrt-honk", "package/deng/openwrt-honk"),
           )
-          cifs_path = "feeds/luci/applications/luci-app-cifs-mount/root/etc/init.d/cifs"
-          kept = []
-          removed = []
-          guarded_cifs = False
-
-          for line in source.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True):
+          cifs = "feeds/luci/applications/luci-app-cifs-mount/root/etc/init.d/cifs"
+          result, removed, guarded = [], [], False
+          for line in src.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True):
               stripped = line.lstrip()
               if not stripped.startswith("#") and "git clone" in line:
-                  match = next(
-                      ((repo, path) for repo, path in targets if repo in line and path in line),
-                      None,
-                  )
+                  match = next((repo for repo, path in targets if repo in line and path in line), None)
                   if match:
-                      removed.append(match[0])
+                      removed.append(match)
                       continue
-
-              if not stripped.startswith("#") and "sed -i" in line and cifs_path in line:
-                  kept.extend([
-                      f'if [[ -f "{cifs_path}" ]]; then\n',
-                      f'    {line.strip()}\n',
+              if not stripped.startswith("#") and "sed -i" in line and cifs in line:
+                  result.extend([
+                      f'if [[ -f "{cifs}" ]]; then\n',
+                      f'  {line.strip()}\n',
                       'else\n',
-                      f'    echo "提示：当前 ImmortalWrt feed 不含 {cifs_path}，跳过旧版 CIFS 修改。"\n',
+                      f'  echo "提示：当前 feed 不含 {cifs}，跳过旧版修改。"\n',
                       'fi\n',
                   ])
-                  guarded_cifs = True
+                  guarded = True
                   continue
-
-              kept.append(line)
-
-          destination.write_text("".join(kept), encoding="utf-8")
-          print("已为本次运行生成幂等 DIY 脚本副本。")
+              result.append(line)
+          dst.write_text("".join(result), encoding="utf-8")
+          print("已生成本次运行专用 DIY 脚本：")
           for repo, _ in targets:
-              status = "跳过重复克隆" if repo in removed else "脚本中未发现重复克隆命令"
-              print(f"  - {repo}: {status}")
-          print("  - CIFS 旧版路径：" + ("已增加文件存在性判断" if guarded_cifs else "未发现对应修改命令"))
+              print(f"  - {repo}: {'已去除重复 clone' if repo in removed else '未发现重复 clone'}")
+          print(f"  - CIFS 旧路径：{'已增加存在性判断' if guarded else '无需修改'}")
           PYDIY
+          bash "$RUNNER_TEMP/diy-imm-x86.sh"
 
-          bash "$DIY_P2_EFFECTIVE"
-
-      - name: 根据固件配置选择 Honk 实现并解析依赖
+      - name: 选择代理组件并生成最终配置
         id: config
         working-directory: /mnt/workdir/openwrt
         shell: bash
@@ -335,1272 +249,608 @@ jobs:
           mkdir -p logs
           cp .config logs/config.input
 
-          OPENWRT_HONK="package/deng/openwrt-honk"
-          DAEUNIVERSE="package/deng/daeuniverse"
-          test -f "$OPENWRT_HONK/ci/build-core.sh"
-          test -f "$DAEUNIVERSE/honk/honk_toolchain.sh"
-
           enabled() { grep -Eq "^$1=(y|m)$" .config; }
-          # DAEUniverse 默认同时启用 Honk 与 DAE。旧 .config 中的 n 可能来自此前包未注册时的 defconfig，
-          # 因此不把历史 is-not-set 记录误判为用户主动关闭；需要关闭时修改 workflow 顶部两个 *_DEFAULT。
-          case "$DAEU_WITH_HONK_DEFAULT" in true|false) ;; *) echo '错误：DAEU_WITH_HONK_DEFAULT 只能为 true/false。' >&2; exit 1 ;; esac
-          case "$DAEU_WITH_DAE_DEFAULT" in true|false) ;; *) echo '错误：DAEU_WITH_DAE_DEFAULT 只能为 true/false。' >&2; exit 1 ;; esac
           set_config() {
-            local symbol="$1" value="$2" config_line
-            case "$value" in
-              y) config_line="${symbol}=y" ;;
-              n) config_line="# ${symbol} is not set" ;;
-              *) echo "错误：set_config 仅支持 y/n，收到 ${value}" >&2; return 1 ;;
-            esac
-            python3 - "$symbol" "$config_line" <<'PYSET'
+            python3 - "$1" "$2" <<'PYSET'
           from pathlib import Path
           import re, sys
-          symbol, config_line = sys.argv[1:]
-          p = Path('.config')
-          lines = p.read_text(encoding='utf-8', errors='replace').splitlines()
-          pattern = re.compile(rf'^(?:{re.escape(symbol)}=.*|# {re.escape(symbol)} is not set)$')
+          symbol, value = sys.argv[1:]
+          if value not in ("y", "n"):
+              raise SystemExit(f"非法配置值：{value}")
+          line = f"{symbol}=y" if value == "y" else f"# {symbol} is not set"
+          path = Path(".config")
+          lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+          pattern = re.compile(rf"^(?:{re.escape(symbol)}=.*|# {re.escape(symbol)} is not set)$")
           out, inserted = [], False
-          for line in lines:
-              if pattern.match(line):
+          for old in lines:
+              if pattern.match(old):
                   if not inserted:
-                      out.append(config_line)
+                      out.append(line)
                       inserted = True
               else:
-                  out.append(line)
+                  out.append(old)
           if not inserted:
-              out.append(config_line)
-          p.write_text('\n'.join(out) + '\n', encoding='utf-8')
+              out.append(line)
+          path.write_text("\n".join(out) + "\n", encoding="utf-8")
           PYSET
           }
-          disable_makefile() {
-            local makefile="$1"
-            if [[ -f "$makefile" ]]; then
-              mv "$makefile" "${makefile}.ci-disabled"
-              echo "已停用未选择的软件包定义：$makefile"
-            fi
+          disable_pkg() {
+            local f="$1"
+            [[ -f "$f" ]] && mv "$f" "$f.ci-disabled"
           }
 
-          USE_LUCI_HONK=false
-          USE_DAEUNIVERSE=false
-          enabled CONFIG_PACKAGE_luci-app-honk && USE_LUCI_HONK=true
-          enabled CONFIG_PACKAGE_luci-app-daeuniverse && USE_DAEUNIVERSE=true
+          OPENWRT_HONK=package/deng/openwrt-honk
+          DAEUNIVERSE=package/deng/daeuniverse
+          USE_HONK=false
+          USE_DAEU=false
+          enabled CONFIG_PACKAGE_luci-app-honk && USE_HONK=true
+          enabled CONFIG_PACKAGE_luci-app-daeuniverse && USE_DAEU=true
 
-          if [[ ! -f target/linux/x86/Makefile ]]; then
-            echo '错误：找不到 target/linux/x86/Makefile，无法识别固件目标内核版本。' >&2
-            exit 1
-          fi
-          KERNEL_PATCHVER="$(sed -n 's/^[[:space:]]*KERNEL_PATCHVER[[:space:]]*:=*[[:space:]]*//p' target/linux/x86/Makefile | head -n1)"
-          [[ -n "$KERNEL_PATCHVER" ]] || {
-            echo '错误：无法从 x86 目标 Makefile 读取 KERNEL_PATCHVER。' >&2
-            exit 1
-          }
-          CORE_MIN_KERNEL=''
-          if [[ "$USE_LUCI_HONK" == true ]]; then
-            # 直接读取 openwrt-honk 上游 CI 脚本声明的稳定通道最低内核，避免本工作流硬编码后与上游脱节。
-            CORE_MIN_KERNEL="$(python3 - "$OPENWRT_HONK/ci/build-core.sh" <<'PYMIN'
-          import re, sys
-          from pathlib import Path
-          text = Path(sys.argv[1]).read_text(encoding='utf-8')
-          m = re.search(r'(?m)^CORE_MIN_KERNEL=\$\{CORE_MIN_KERNEL:-([0-9]+(?:\.[0-9]+){1,2})\}$', text)
-          if not m:
-              raise SystemExit('无法从上游 ci/build-core.sh 解析 CORE_MIN_KERNEL；请检查上游接口变化。')
-          print(m.group(1))
-          PYMIN
-            )"
-            python3 - "$KERNEL_PATCHVER" "$CORE_MIN_KERNEL" <<'PYKERNEL'
-          import sys
-          def version(value):
-              parts = [int(x) for x in value.split('.')]
-              return tuple((parts + [0, 0, 0])[:3])
-          if version(sys.argv[1]) < version(sys.argv[2]):
-              print(f"错误：当前 x86 内核系列为 {sys.argv[1]}，openwrt-honk 稳定通道最低要求为 Linux {sys.argv[2]}。", file=sys.stderr)
-              print('该仓库另有 Linux 6.6 实验通道，需要单独运行 build-doona.sh 与 prepare-linux66-package.py；本工作流不会错误地把稳定核心用于旧内核。', file=sys.stderr)
-              raise SystemExit(1)
-          PYKERNEL
-          fi
-
-          if [[ "$USE_LUCI_HONK" == true && "$USE_DAEUNIVERSE" == true ]]; then
-            echo '错误：不能同时选择 luci-app-honk 与 luci-app-daeuniverse。' >&2
-            echo '两个仓库都定义了 honk 核心包，包名及核心服务存在冲突；请在固件配置中保留其中一个 LuCI 应用。' >&2
+          if [[ "$USE_HONK" == true && "$USE_DAEU" == true ]]; then
+            echo '错误：不能同时启用 luci-app-honk 与 luci-app-daeuniverse；两个项目均定义 honk 核心包。' >&2
             exit 1
           fi
 
-          if [[ "$USE_LUCI_HONK" == true ]]; then
+          HONK_ENABLED=false
+          DAE_ENABLED=false
+          HONK_MODE=none
+          if [[ "$USE_HONK" == true ]]; then
             HONK_MODE=openwrt-honk
             HONK_ENABLED=true
-            DAE_ENABLED=false
-            disable_makefile "$DAEUNIVERSE/honk/Makefile"
-            disable_makefile "$DAEUNIVERSE/dae/Makefile"
-            disable_makefile "$DAEUNIVERSE/luci-app-daeuniverse/Makefile"
-          elif [[ "$USE_DAEUNIVERSE" == true ]]; then
+            set_config CONFIG_PACKAGE_honk y
+            disable_pkg "$DAEUNIVERSE/honk/Makefile"
+            disable_pkg "$DAEUNIVERSE/dae/Makefile"
+            disable_pkg "$DAEUNIVERSE/luci-app-daeuniverse/Makefile"
+          elif [[ "$USE_DAEU" == true ]]; then
             HONK_MODE=daeuniverse
+            [[ "$DAEU_WITH_HONK_DEFAULT" == true || "$DAEU_WITH_HONK_DEFAULT" == false ]]
+            [[ "$DAEU_WITH_DAE_DEFAULT" == true || "$DAEU_WITH_DAE_DEFAULT" == false ]]
             HONK_ENABLED="$DAEU_WITH_HONK_DEFAULT"
             DAE_ENABLED="$DAEU_WITH_DAE_DEFAULT"
-            grep -Eq '^[[:space:]]*config[[:space:]]+DAEU_WITH_HONK[[:space:]]*$' "$DAEUNIVERSE/luci-app-daeuniverse/Makefile" || {
-              echo '错误：上游 LuCI Makefile 不再定义 DAEU_WITH_HONK，需重新核对默认配置接口。' >&2; exit 1;
-            }
-            grep -Eq '^[[:space:]]*config[[:space:]]+DAEU_WITH_DAE[[:space:]]*$' "$DAEUNIVERSE/luci-app-daeuniverse/Makefile" || {
-              echo '错误：上游 LuCI Makefile 不再定义 DAEU_WITH_DAE，需重新核对默认配置接口。' >&2; exit 1;
-            }
-            grep -Fq 'define Package/honk' "$DAEUNIVERSE/honk/Makefile" || {
-              echo '错误：DAEUniverse honk/Makefile 未定义 Package/honk。' >&2; exit 1;
-            }
-            grep -Fq 'define Package/dae' "$DAEUNIVERSE/dae/Makefile" || {
-              echo '错误：DAEUniverse dae/Makefile 未定义 Package/dae。' >&2; exit 1;
-            }
-            disable_makefile "$OPENWRT_HONK/honk/Makefile"
-            disable_makefile "$OPENWRT_HONK/luci-app-honk/Makefile"
-            # 两个核心包的 Makefile 必须保持可见，供 LuCI 条件依赖解析；
-            # 是否实际编译由 CONFIG_DAEU_WITH_* 和 CONFIG_PACKAGE_* 控制。
+            set_config CONFIG_DAEU_WITH_HONK "$([[ "$HONK_ENABLED" == true ]] && echo y || echo n)"
+            set_config CONFIG_DAEU_WITH_DAE "$([[ "$DAE_ENABLED" == true ]] && echo y || echo n)"
+            set_config CONFIG_PACKAGE_honk "$([[ "$HONK_ENABLED" == true ]] && echo y || echo n)"
+            set_config CONFIG_PACKAGE_dae "$([[ "$DAE_ENABLED" == true ]] && echo y || echo n)"
+            disable_pkg "$OPENWRT_HONK/honk/Makefile"
+            disable_pkg "$OPENWRT_HONK/luci-app-honk/Makefile"
           else
-            HONK_MODE=none
-            HONK_ENABLED=false
-            DAE_ENABLED=false
+            disable_pkg "$OPENWRT_HONK/honk/Makefile"
+            disable_pkg "$OPENWRT_HONK/luci-app-honk/Makefile"
+            disable_pkg "$DAEUNIVERSE/honk/Makefile"
+            disable_pkg "$DAEUNIVERSE/dae/Makefile"
+            disable_pkg "$DAEUNIVERSE/luci-app-daeuniverse/Makefile"
             if enabled CONFIG_PACKAGE_honk || enabled CONFIG_PACKAGE_dae; then
-              echo '错误：配置选择了独立 honk/dae 核心，却没有选择对应的 LuCI 应用。' >&2
-              echo '为避免两个仓库的 honk 包名冲突，请选择 luci-app-honk 或 luci-app-daeuniverse。' >&2
+              echo '错误：配置选择了独立 honk/dae 核心，但没有选择相应 LuCI 应用。' >&2
               exit 1
             fi
-            disable_makefile "$OPENWRT_HONK/honk/Makefile"
-            disable_makefile "$OPENWRT_HONK/luci-app-honk/Makefile"
-            disable_makefile "$DAEUNIVERSE/honk/Makefile"
-            disable_makefile "$DAEUNIVERSE/dae/Makefile"
-            disable_makefile "$DAEUNIVERSE/luci-app-daeuniverse/Makefile"
           fi
 
-          # 上游包位于 package/deng/<repo>/<package>/Makefile，保留原路径供 OpenWrt 扫描。
-          # 不创建第二套 feed symlink，避免同一源码重复注册。
-          if [[ "$HONK_MODE" == openwrt-honk ]]; then
-            # luci-app-honk 对应的核心包必须进入最终固件，不只生成 LuCI 页面。
-            set_config CONFIG_PACKAGE_honk y
-          fi
-
-          # DAEUniverse 的 LuCI 包只声明运行时依赖；这里显式把所选核心设为 y，
-          # 确保核心 APK/IPK 一定进入本次编译和固件包仓库，而不只是出现在依赖元数据中。
-          if [[ "$HONK_MODE" == daeuniverse ]]; then
-            if [[ "$HONK_ENABLED" == true ]]; then
-              set_config CONFIG_DAEU_WITH_HONK y
-              set_config CONFIG_PACKAGE_honk y
-            else
-              set_config CONFIG_DAEU_WITH_HONK n
-              set_config CONFIG_PACKAGE_honk n
-            fi
-            if [[ "$DAE_ENABLED" == true ]]; then
-              set_config CONFIG_DAEU_WITH_DAE y
-              set_config CONFIG_PACKAGE_dae y
-            else
-              set_config CONFIG_DAEU_WITH_DAE n
-              set_config CONFIG_PACKAGE_dae n
-            fi
-          fi
-
-          # ccache 是普通 C/C++ 包构建加速，不参与 Rust linker 字段。
-          set_config CONFIG_CCACHE y
-
-          # 仅在确实选择 Honk/DAE 核心时打开 eBPF/BTF 内核选项。
-          # 未选择代理核心时，不扩大内核配置，也不安装额外内核依赖。
+          # 两套预编译核心都使用 eBPF CO-RE；内核 BTF 和相关 BPF 能力必须进入最终配置。
           if [[ "$HONK_ENABLED" == true || "$DAE_ENABLED" == true ]]; then
-            for symbol in \
-              CONFIG_KERNEL_CGROUP_BPF \
-              CONFIG_KERNEL_BPF_EVENTS \
-              CONFIG_KERNEL_KPROBES \
-              CONFIG_KERNEL_KPROBE_EVENTS \
-              CONFIG_KERNEL_DEBUG_INFO_BTF; do
+            for symbol in CONFIG_KERNEL_CGROUP_BPF CONFIG_KERNEL_BPF_EVENTS \
+              CONFIG_KERNEL_KPROBES CONFIG_KERNEL_KPROBE_EVENTS CONFIG_KERNEL_DEBUG_INFO_BTF; do
               set_config "$symbol" y
             done
           fi
 
-          echo "当前选择：$HONK_MODE；Honk 核心：$HONK_ENABLED；DAE 核心：$DAE_ENABLED"
-          echo '正在解析固件配置（make defconfig）……'
-          if ! RECURSIVE_DEP_IS_ERROR=0 make defconfig > logs/make-defconfig.log 2>&1; then
-            echo '错误：make defconfig 执行失败，以下为完整日志：' >&2
+          set_config CONFIG_CCACHE y
+          RECURSIVE_DEP_IS_ERROR=0 make defconfig > logs/make-defconfig.log 2>&1 || {
+            echo '错误：make defconfig 失败，完整日志如下：' >&2
             cat logs/make-defconfig.log >&2
             exit 1
-          fi
-          if [[ ! -s .config ]] || ! grep -q '^CONFIG_HAVE_DOT_CONFIG=y$' .config; then
-            echo '错误：make defconfig 未生成有效的 .config。' >&2
-            cat logs/make-defconfig.log >&2
-            exit 1
-          fi
+          }
+          grep -q '^CONFIG_HAVE_DOT_CONFIG=y$' .config || {
+            echo '错误：make defconfig 未生成有效配置。' >&2; exit 1;
+          }
 
-          # 未选中组件产生的递归依赖提示仅记录；真实失败以 make defconfig 的退出码为准。
-          RECURSIVE_REPORT="$(grep -nF 'recursive dependency detected' logs/make-defconfig.log || true)"
-          if [[ -n "$RECURSIVE_REPORT" ]]; then
-            RECURSIVE_COUNT="$(printf '%s\n' "$RECURSIVE_REPORT" | grep -c . || true)"
-            {
-              echo '### Kconfig 递归依赖提示（非致命）'
-              echo
-              echo "检测到 **${RECURSIVE_COUNT}** 条提示；`make defconfig` 已成功完成，继续构建。"
-              echo '```text'
-              printf '%s\n' "$RECURSIVE_REPORT" | head -n 40
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$HONK_MODE" == openwrt-honk ]]; then
+            grep -q '^CONFIG_PACKAGE_luci-app-honk=y$' .config || {
+              echo '错误：luci-app-honk 未保留在最终配置。' >&2; exit 1;
+            }
+            grep -q '^CONFIG_PACKAGE_honk=y$' .config || {
+              echo '错误：honk 核心包未保留在最终配置。' >&2; exit 1;
+            }
+            # kenzok8 稳定预编译核心仅支持 Linux 6.12+。
+            KERNEL_PATCHVER="$(sed -n 's/^[[:space:]]*KERNEL_PATCHVER[[:space:]]*:=*[[:space:]]*//p' target/linux/x86/Makefile | head -n1)"
+            python3 - "$KERNEL_PATCHVER" <<'PYKERNEL'
+          import sys
+          v = tuple(int(x) for x in (sys.argv[1].split('.') + ['0','0'])[:2])
+          if v < (6, 12):
+              raise SystemExit(f"当前 x86 内核系列为 {sys.argv[1]}；openwrt-honk 稳定预编译核心要求 Linux 6.12+。")
+          PYKERNEL
+          elif [[ "$HONK_MODE" == daeuniverse ]]; then
+            grep -q '^CONFIG_PACKAGE_luci-app-daeuniverse=y$' .config || {
+              echo '错误：luci-app-daeuniverse 未保留在最终配置。' >&2; exit 1;
+            }
+            if [[ "$HONK_ENABLED" == true ]]; then grep -q '^CONFIG_PACKAGE_honk=y$' .config; fi
+            if [[ "$DAE_ENABLED" == true ]]; then grep -q '^CONFIG_PACKAGE_dae=y$' .config; fi
           fi
-
-          case "$HONK_MODE" in
-            openwrt-honk)
-              grep -Eq '^CONFIG_PACKAGE_luci-app-honk=(y|m)$' .config || {
-                echo '错误：最终配置未保留 luci-app-honk。' >&2; exit 1;
-              }
-              grep -Eq '^CONFIG_PACKAGE_honk=y$' .config || {
-                echo '错误：最终配置未保留 honk 核心包。' >&2; exit 1;
-              }
-              ;;
-            daeuniverse)
-              grep -Eq '^CONFIG_PACKAGE_luci-app-daeuniverse=(y|m)$' .config || {
-                echo '错误：最终配置未保留 luci-app-daeuniverse。' >&2; exit 1;
-              }
-              if [[ "$HONK_ENABLED" == true ]]; then
-                grep -Eq '^CONFIG_PACKAGE_honk=y$' .config || {
-                  echo '错误：DAEU_WITH_HONK 已启用，但最终配置没有 honk 核心包。' >&2; exit 1;
-                }
-              fi
-              if [[ "$DAE_ENABLED" == true ]]; then
-                grep -Eq '^CONFIG_PACKAGE_dae=y$' .config || {
-                  echo '错误：DAEU_WITH_DAE 已启用，但最终配置没有 dae 核心包。' >&2; exit 1;
-                }
-              fi
-              ;;
-            none) ;;
-          esac
 
           if [[ "$HONK_ENABLED" == true || "$DAE_ENABLED" == true ]]; then
-            for symbol in \
-              CONFIG_KERNEL_CGROUP_BPF \
-              CONFIG_KERNEL_BPF_EVENTS \
-              CONFIG_KERNEL_KPROBES \
-              CONFIG_KERNEL_KPROBE_EVENTS \
-              CONFIG_KERNEL_DEBUG_INFO_BTF; do
+            for symbol in CONFIG_KERNEL_CGROUP_BPF CONFIG_KERNEL_BPF_EVENTS \
+              CONFIG_KERNEL_KPROBES CONFIG_KERNEL_KPROBE_EVENTS CONFIG_KERNEL_DEBUG_INFO_BTF; do
               grep -q "^${symbol}=y$" .config || {
-                echo "错误：核心需要的内核选项 ${symbol} 未能由 Kconfig 保留。" >&2
-                exit 1
+                echo "错误：内核配置未保留 ${symbol}=y。" >&2; exit 1;
               }
             done
           fi
-
           grep -q '^CONFIG_CCACHE=y$' .config || {
-            echo '错误：当前源码树未能启用 CONFIG_CCACHE。' >&2
-            exit 1
+            echo '错误：CONFIG_CCACHE 未保留。' >&2; exit 1;
           }
 
-          for flow_pkg in flowcone luci-app-flowcone; do
-            if grep -Eq "^CONFIG_PACKAGE_${flow_pkg}=(y|m)$" logs/config.input; then
-              grep -Eq "^CONFIG_PACKAGE_${flow_pkg}=(y|m)$" .config || {
-                echo "错误：输入配置选择了 ${flow_pkg}，但 Kconfig 未能保留该组件。" >&2
-                exit 1
-              }
-            fi
-          done
           FLOWCONE_ENABLED=false
           if grep -Eq '^CONFIG_PACKAGE_(flowcone|luci-app-flowcone)=(y|m)$' .config; then
             FLOWCONE_ENABLED=true
           fi
-
           cp .config logs/config.build
-          echo "honk_mode=$HONK_MODE" >> "$GITHUB_OUTPUT"
-          echo "honk_enabled=$HONK_ENABLED" >> "$GITHUB_OUTPUT"
-          echo "dae_enabled=$DAE_ENABLED" >> "$GITHUB_OUTPUT"
-          echo "flowcone_enabled=$FLOWCONE_ENABLED" >> "$GITHUB_OUTPUT"
-          echo "kernel_patchver=$KERNEL_PATCHVER" >> "$GITHUB_OUTPUT"
-          echo "core_min_kernel=$CORE_MIN_KERNEL" >> "$GITHUB_OUTPUT"
-
           {
-            echo '### Honk / DAE 组件选择'
-            echo "- LuCI 实现：\`$HONK_MODE\`"
-            echo "- x86 内核系列：\`$KERNEL_PATCHVER\`"
-            echo "- openwrt-honk 上游最低内核：\`${CORE_MIN_KERNEL:-不适用}\`"
+            echo "honk_mode=$HONK_MODE"
+            echo "honk_enabled=$HONK_ENABLED"
+            echo "dae_enabled=$DAE_ENABLED"
+            echo "flowcone_enabled=$FLOWCONE_ENABLED"
+            echo "kernel_patchver=${KERNEL_PATCHVER:-unknown}"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo '### 组件选择'
+            echo "- 代理方案：\`$HONK_MODE\`"
             echo "- Honk 核心：\`$HONK_ENABLED\`"
             echo "- DAE 核心：\`$DAE_ENABLED\`"
             echo "- FlowCone：\`$FLOWCONE_ENABLED\`"
-            echo '- 未选择仓库的重复核心 Makefile 已停用，避免两个 `honk` 包定义冲突。'
-            echo "- DAEUniverse 默认核心策略：Honk=${DAEU_WITH_HONK_DEFAULT}；DAE=${DAEU_WITH_DAE_DEFAULT}（在 workflow 顶部可修改）。"
-            echo '- 核心包 Makefile 保持在仓库原始 package/deng 路径，由 OpenWrt 正常扫描；未选中的核心仅通过 Kconfig 关闭。'
-            if [[ "$HONK_ENABLED" == true || "$DAE_ENABLED" == true ]]; then
-              echo '- eBPF/BTF 内核选项：已请求启用，并在最终配置中验证。'
-            else
-              echo '- eBPF/BTF 内核选项：未因未选组件而额外启用。'
-            fi
+            echo "- x86 内核系列：\`${KERNEL_PATCHVER:-未检测}\`"
+            echo '- Honk / DAE 核心使用上游预编译文件，不安装核心专用 Rust nightly、Zig、bpf-linker、cargo-zigbuild 或 Go 工具链。'
           } >> "$GITHUB_STEP_SUMMARY"
 
-          echo '## 固件配置检查结果' >> "$GITHUB_STEP_SUMMARY"
-          echo '- Kconfig：`make defconfig` 成功' >> "$GITHUB_STEP_SUMMARY"
-          echo '- ccache：已启用' >> "$GITHUB_STEP_SUMMARY"
-
-      - name: 按 DAE 上游 go.mod 准备源码并解析 Go 版本
-        id: dae_go_source
-        if: steps.config.outputs.honk_mode == 'daeuniverse' && steps.config.outputs.dae_enabled == 'true'
+      - name: 解析 DAEUniverse 上游预编译核心版本
+        id: dae_release
+        if: steps.config.outputs.honk_mode == 'daeuniverse' && (steps.config.outputs.honk_enabled == 'true' || steps.config.outputs.dae_enabled == 'true')
         working-directory: /mnt/workdir/openwrt
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HONK_ENABLED: ${{ steps.config.outputs.honk_enabled }}
+          DAE_ENABLED: ${{ steps.config.outputs.dae_enabled }}
         run: |
           set -euo pipefail
-          DAE_MAKEFILE='package/deng/daeuniverse/dae/Makefile'
-          DAE_SRC_DIR='package/deng/daeuniverse/dae/dae-src'
-          DAE_SRC_URL="$(sed -n 's/^[[:space:]]*DAE_SRC_URL:=//p' "$DAE_MAKEFILE" | head -n1)"
-          DAE_SRC_COMMIT="$(sed -n 's/^[[:space:]]*DAE_SRC_VERSION:=//p' "$DAE_MAKEFILE" | head -n1)"
-          [[ -n "$DAE_SRC_URL" && "$DAE_SRC_COMMIT" =~ ^[0-9a-f]{40}$ ]] || {
-            echo '错误：无法从 DAE Makefile 读取有效的源码 URL/40 位 commit。' >&2
-            exit 1
-          }
+          REPO_DIR=package/deng/daeuniverse
+          RELEASE_JSON="$RUNNER_TEMP/daeuniverse-latest-release.json"
+          curl -fsSL --retry 5 --retry-delay 3 \
+            -H 'Accept: application/vnd.github+json' \
+            -H 'X-GitHub-Api-Version: 2022-11-28' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/QiuSimons/luci-app-daeuniverse/releases/latest \
+            -o "$RELEASE_JSON"
 
-          # 预先检出 Makefile 锁定的同一份源码，只读取 go.mod；正式构建脚本会复用该目录并初始化子模块。
-          if [[ -d "$DAE_SRC_DIR/.git" ]]; then
-            CURRENT_URL="$(git -C "$DAE_SRC_DIR" remote get-url origin 2>/dev/null || true)"
-            CURRENT_COMMIT="$(git -C "$DAE_SRC_DIR" rev-parse HEAD 2>/dev/null || true)"
-            if [[ "$CURRENT_URL" != "$DAE_SRC_URL" || "$CURRENT_COMMIT" != "$DAE_SRC_COMMIT" ]]; then
-              rm -rf "$DAE_SRC_DIR"
-            fi
-          elif [[ -e "$DAE_SRC_DIR" ]]; then
-            rm -rf "$DAE_SRC_DIR"
-          fi
-
-          if [[ ! -d "$DAE_SRC_DIR/.git" ]]; then
-            mkdir -p "$(dirname "$DAE_SRC_DIR")"
-            DAE_TMP="$(mktemp -d "$(dirname "$DAE_SRC_DIR")/.dae-src.XXXXXX")"
-            if ! git init -q "$DAE_TMP" || \
-               ! git -C "$DAE_TMP" remote add origin "$DAE_SRC_URL" || \
-               ! git -C "$DAE_TMP" fetch --depth=1 origin "$DAE_SRC_COMMIT" || \
-               ! git -C "$DAE_TMP" checkout -q --detach FETCH_HEAD; then
-              rm -rf "$DAE_TMP"
-              echo '错误：无法获取 DAE Makefile 锁定的源码 commit。' >&2
-              exit 1
-            fi
-            mv "$DAE_TMP" "$DAE_SRC_DIR"
-          fi
-
-          [[ "$(git -C "$DAE_SRC_DIR" remote get-url origin)" == "$DAE_SRC_URL" ]]
-          [[ "$(git -C "$DAE_SRC_DIR" rev-parse HEAD)" == "$DAE_SRC_COMMIT" ]]
-          [[ -s "$DAE_SRC_DIR/go.mod" ]] || {
-            echo '错误：DAE 固定 commit 中不存在 go.mod。' >&2
-            exit 1
-          }
-
-          # 优先使用 go.mod 的 toolchain 指令；没有时使用 go 指令。
-          # setup-go 会安装精确补丁版本，避免 GOTOOLCHAIN=local 下运行时版本不足。
-          DAE_REQUIRED_GO="$(python3 - "$DAE_SRC_DIR/go.mod" <<'PYGO'
+          # 这里只把 IPK 当作“预编译 ELF 的载体”，不将其安装到固件。
+          # IPK 的数据区是 data.tar.gz，避免解析 OpenWrt 25.12+ APKv3/ADB 格式。
+          python3 - "$RELEASE_JSON" "$REPO_DIR" "$HONK_ENABLED" "$DAE_ENABLED" "$GITHUB_OUTPUT" <<'PYSELECT'
+          import json, os, re, sys
           from pathlib import Path
-          import re, sys
-          text = Path(sys.argv[1]).read_text(encoding='utf-8')
-          toolchain = re.search(r'(?m)^\s*toolchain\s+go(\d+\.\d+(?:\.\d+)?)\s*(?:(?:#|//).*)?$', text)
-          go_line = re.search(r'(?m)^\s*go\s+(\d+\.\d+(?:\.\d+)?)\s*(?:(?:#|//).*)?$', text)
-          version = toolchain.group(1) if toolchain else (go_line.group(1) if go_line else '')
-          if not version:
-              raise SystemExit('无法从 DAE go.mod 解析 go/toolchain 版本指令')
-          print(version)
-          PYGO
-          )"
-          [[ "$DAE_REQUIRED_GO" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || {
-            echo "错误：DAE go.mod 给出了无法识别的 Go 版本：$DAE_REQUIRED_GO" >&2
-            exit 1
+
+          release_file, repo_dir, honk_enabled, dae_enabled, output = sys.argv[1:]
+          repo = Path(repo_dir)
+          release = json.loads(Path(release_file).read_text(encoding="utf-8"))
+          if release.get("draft") or release.get("prerelease"):
+              raise SystemExit("最新 DAEUniverse Release 不是正式发布版本，拒绝使用。")
+
+          assets = release.get("assets", [])
+          selected = {}
+          versions_seen = {}
+          for package, enabled in (("honk", honk_enabled == "true"), ("dae", dae_enabled == "true")):
+              if not enabled:
+                  continue
+              makefile = repo / package / "Makefile"
+              text = makefile.read_text(encoding="utf-8")
+              def value(key):
+                  m = re.search(rf"(?m)^{re.escape(key)}\s*:=\s*(\S+)\s*$", text)
+                  if not m:
+                      raise SystemExit(f"无法从 {makefile} 读取 {key}")
+                  return m.group(1)
+              pkg_version = value("PKG_VERSION")
+              pkg_release = value("PKG_RELEASE").removeprefix("r")
+              if not pkg_release.isdigit():
+                  raise SystemExit(f"{package} 的 PKG_RELEASE 格式无法识别：{pkg_release}")
+
+              # x86_64 + OpenWrt 24.10 IPK；只提取静态核心，不复用包元数据。
+              pattern = re.compile(
+                  rf"^{re.escape(package)}_{re.escape(pkg_version)}-r{pkg_release}_x86_64-openwrt-(24\.10\.\d+)\.ipk$"
+              )
+              candidates = []
+              for asset in assets:
+                  match = pattern.fullmatch(asset.get("name", ""))
+                  if not match:
+                      continue
+                  platform_version = match.group(1)
+                  digest = asset.get("digest") or ""
+                  if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+                      raise SystemExit(f"Release 资产缺少 GitHub SHA-256 digest：{asset.get('name')}")
+                  candidates.append((tuple(int(x) for x in platform_version.split(".")), platform_version, asset))
+              if not candidates:
+                  raise SystemExit(
+                      f"最新 Release 中没有与 {package} {pkg_version}-r{pkg_release}、"
+                      "x86_64、OpenWrt 24.10 系列匹配的 IPK 预编译包。"
+                  )
+              candidates.sort(key=lambda item: item[0], reverse=True)
+              _, platform_version, asset = candidates[0]
+              selected[package] = asset
+              versions_seen[package] = platform_version
+
+          if len(set(versions_seen.values())) > 1:
+              raise SystemExit(f"Honk 与 DAE 预编译包来自不同 SDK 版本：{versions_seen}")
+          chosen_version = next(iter(versions_seen.values()), "")
+          values = {
+              "release_tag": release.get("tag_name", ""),
+              "release_url": release.get("html_url", ""),
+              "openwrt_asset_version": chosen_version,
           }
+          for package, asset in selected.items():
+              values[f"{package}_asset_name"] = asset["name"]
+              values[f"{package}_asset_url"] = asset["browser_download_url"]
+              values[f"{package}_asset_sha256"] = asset["digest"].split(":", 1)[1].lower()
+          with Path(output).open("a", encoding="utf-8") as f:
+              for key, val in values.items():
+                  f.write(f"{key}={val}\n")
+          print(f"已选取 DAEUniverse Release：{release.get('tag_name')}")
+          print("核心载体：OpenWrt 24.10 IPK（只提取 /usr/bin 下的静态 ELF）")
+          for package, asset in selected.items():
+              print(f"  {package}: {asset['name']} ({asset['digest']})")
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+              summary.write("### DAEUniverse 预编译核心版本\n")
+              summary.write(f"- Release：`{release.get('tag_name', '')}`\n")
+              summary.write(f"- 资产平台：OpenWrt `{chosen_version}`（IPK 仅作为核心二进制载体）\n")
+              summary.write("- 核心包只提取静态 ELF，不安装上游 IPK，也不引入其依赖元数据。\n")
+          PYSELECT
 
-          echo "go_version=$DAE_REQUIRED_GO" >> "$GITHUB_OUTPUT"
-          echo "dae_commit=$DAE_SRC_COMMIT" >> "$GITHUB_OUTPUT"
-          {
-            echo '### DAE 上游 Go 工具链要求'
-            echo "- DAE 源码 commit：\`$DAE_SRC_COMMIT\`"
-            echo "- go.mod 文件：\`$DAE_SRC_DIR/go.mod\`"
-            echo "- 要求安装 Go：\`$DAE_REQUIRED_GO\`"
-            echo '- Go 版本直接来自该 commit 的 go.mod（优先 toolchain 指令），不再使用 workflow 中的旧固定版本。'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: 安装与所选核心兼容的 Go 工具链
-        uses: actions/setup-go@v7
-        with:
-          go-version: ${{ steps.dae_go_source.outputs.go_version || '1.26.10' }}
-          cache: false
-
-      - name: 验证 Go 工具链满足 DAE 最低版本
-        if: steps.dae_go_source.outputs.go_version != ''
+      - name: 下载、校验并提取 DAEUniverse 预编译核心
+        id: dae_prebuilt
+        if: steps.config.outputs.honk_mode == 'daeuniverse' && (steps.config.outputs.honk_enabled == 'true' || steps.config.outputs.dae_enabled == 'true')
+        working-directory: /mnt/workdir/openwrt
         shell: bash
         env:
-          DAE_REQUIRED_GO: ${{ steps.dae_go_source.outputs.go_version }}
+          HONK_ENABLED: ${{ steps.config.outputs.honk_enabled }}
+          DAE_ENABLED: ${{ steps.config.outputs.dae_enabled }}
+          HONK_ASSET_NAME: ${{ steps.dae_release.outputs.honk_asset_name }}
+          HONK_ASSET_URL: ${{ steps.dae_release.outputs.honk_asset_url }}
+          HONK_ASSET_SHA256: ${{ steps.dae_release.outputs.honk_asset_sha256 }}
+          DAE_ASSET_NAME: ${{ steps.dae_release.outputs.dae_asset_name }}
+          DAE_ASSET_URL: ${{ steps.dae_release.outputs.dae_asset_url }}
+          DAE_ASSET_SHA256: ${{ steps.dae_release.outputs.dae_asset_sha256 }}
         run: |
           set -euo pipefail
-          ACTUAL_GO="$(go env GOVERSION | sed 's/^go//')"
-          python3 - "$DAE_REQUIRED_GO" "$ACTUAL_GO" <<'PYVERIFYGO'
-          import sys
-          def version(value):
-              parts = [int(item) for item in value.split('.')]
-              return tuple((parts + [0, 0, 0])[:3])
-          required, actual = sys.argv[1:]
-          if version(actual) < version(required):
-              raise SystemExit(f'错误：当前 Go {actual} 低于 DAE 要求的 Go {required}')
-          print(f'Go 工具链验证通过：实际 {actual}，DAE 要求 {required}')
-          PYVERIFYGO
+          REPO_DIR=package/deng/daeuniverse
+          PREBUILT_DIR="$RUNNER_TEMP/dae-prebuilt"
+          mkdir -p "$PREBUILT_DIR"
+          download_and_verify() {
+            local name="$1" url="$2" sha="$3" out="$4"
+            [[ -n "$name" && -n "$url" && "$sha" =~ ^[0-9a-f]{64}$ ]] || {
+              echo "错误：上游预编译资产元数据不完整：$name" >&2; return 1;
+            }
+            curl -fL --retry 5 --retry-delay 3 --retry-all-errors "$url" -o "$out"
+            echo "$sha  $out" | sha256sum -c -
+            echo "已验证上游发布包：$name"
+          }
+          if [[ "$HONK_ENABLED" == true ]]; then
+            download_and_verify "$HONK_ASSET_NAME" "$HONK_ASSET_URL" "$HONK_ASSET_SHA256" "$PREBUILT_DIR/honk.ipk"
+          fi
+          if [[ "$DAE_ENABLED" == true ]]; then
+            download_and_verify "$DAE_ASSET_NAME" "$DAE_ASSET_URL" "$DAE_ASSET_SHA256" "$PREBUILT_DIR/dae.ipk"
+          fi
 
-      - name: 按已选组件安装稳定版 Rust
-        if: steps.config.outputs.honk_enabled == 'true' || steps.config.outputs.flowcone_enabled == 'true'
+          # OpenWrt 24.10 IPK 是 gzip(tar)，其中 data.tar.gz 才是实际文件系统内容。
+          # 这里只抽取单一静态 ELF，不安装、不引入 IPK 的依赖和维护脚本。
+          python3 - "$PREBUILT_DIR" "$REPO_DIR" "$HONK_ENABLED" "$DAE_ENABLED" <<'PYEXTRACT'
+          from pathlib import Path, PurePosixPath
+          import io, sys, tarfile
+
+          root, repo, honk_enabled, dae_enabled = sys.argv[1:]
+          root, repo = Path(root), Path(repo)
+
+          def extract(package, member, output):
+              ipk = root / f"{package}.ipk"
+              with tarfile.open(ipk, mode="r:gz") as outer:
+                  data_members = [m for m in outer.getmembers()
+                                  if m.isfile() and PurePosixPath(m.name).name == "data.tar.gz"]
+                  if len(data_members) != 1:
+                      raise SystemExit(f"{ipk.name} 中 data.tar.gz 数量异常：{len(data_members)}")
+                  stream = outer.extractfile(data_members[0])
+                  if stream is None:
+                      raise SystemExit(f"无法读取 {ipk.name} 的 data.tar.gz")
+                  payload = stream.read()
+              with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as data:
+                  matches = [m for m in data.getmembers()
+                             if m.isfile() and PurePosixPath(m.name).as_posix().lstrip("./") == member]
+                  if len(matches) != 1:
+                      raise SystemExit(f"{ipk.name} 中找不到唯一文件 {member}，实际匹配 {len(matches)} 个")
+                  source = data.extractfile(matches[0])
+                  if source is None:
+                      raise SystemExit(f"无法读取 {member}")
+                  output.parent.mkdir(parents=True, exist_ok=True)
+                  output.write_bytes(source.read())
+                  output.chmod(0o755)
+              print(f"已提取 {ipk.name}: {member} -> {output}")
+
+          if honk_enabled == "true":
+              extract("honk", "usr/bin/honk-core", repo / "honk/files/honk-core.bin")
+          if dae_enabled == "true":
+              extract("dae", "usr/bin/dae", repo / "dae/files/dae.bin")
+          PYEXTRACT
+
+          validate_elf() {
+            local path="$1" desc
+            desc="$(file -b "$path")"
+            echo "$path：$desc"
+            [[ "$desc" == *ELF* && "$desc" == *"64-bit"* && "$desc" == *"x86-64"* ]] || {
+              echo "错误：预编译核心不是 x86_64 ELF：$path" >&2; return 1;
+            }
+            [[ "$desc" == *"statically linked"* || "$desc" == *"static-pie linked"* ]] || {
+              echo "错误：预编译核心不是静态链接 ELF：$path" >&2; return 1;
+            }
+          }
+
+          HONK_BIN_SHA='未启用'
+          DAE_BIN_SHA='未启用'
+          if [[ "$HONK_ENABLED" == true ]]; then
+            validate_elf "$REPO_DIR/honk/files/honk-core.bin"
+            HONK_BIN_SHA="$(sha256sum "$REPO_DIR/honk/files/honk-core.bin" | awk '{print $1}')"
+            python3 - "$REPO_DIR/honk/Makefile" <<'PYPATCHHONK'
+          from pathlib import Path
+          import sys
+          path = Path(sys.argv[1])
+          text = path.read_text(encoding="utf-8")
+          old = '"$(CURDIR)/build_honk_core.sh" --if-needed "$(ARCH)" "$(CURDIR)/files/honk-core.bin"'
+          new = '@test -s "$(CURDIR)/files/honk-core.bin" || { echo "预编译 Honk 核心缺失，禁止源码编译。" >&2; exit 1; }'
+          if text.count(old) != 1:
+              raise SystemExit(f"Honk Makefile 构建入口数量异常：预期 1，实际 {text.count(old)}")
+          path.write_text(text.replace(old, new, 1), encoding="utf-8")
+          PYPATCHHONK
+          fi
+          if [[ "$DAE_ENABLED" == true ]]; then
+            validate_elf "$REPO_DIR/dae/files/dae.bin"
+            DAE_BIN_SHA="$(sha256sum "$REPO_DIR/dae/files/dae.bin" | awk '{print $1}')"
+            python3 - "$REPO_DIR/dae/Makefile" <<'PYPATCHDAE'
+          from pathlib import Path
+          import sys
+          path = Path(sys.argv[1])
+          text = path.read_text(encoding="utf-8")
+          old = '"$(CURDIR)/build_dae_core.sh" --if-needed "$(ARCH)" "$(CURDIR)/files/dae.bin"'
+          new = '@test -s "$(CURDIR)/files/dae.bin" || { echo "预编译 DAE 核心缺失，禁止源码编译。" >&2; exit 1; }'
+          if text.count(old) != 1:
+              raise SystemExit(f"DAE Makefile 构建入口数量异常：预期 1，实际 {text.count(old)}")
+          path.write_text(text.replace(old, new, 1), encoding="utf-8")
+          PYPATCHDAE
+          fi
+
+          {
+            echo "honk_binary_sha256=$HONK_BIN_SHA"
+            echo "dae_binary_sha256=$DAE_BIN_SHA"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo '### DAEUniverse 预编译核心校验'
+            echo '- 包装文件：OpenWrt 24.10 IPK；只提取核心 ELF，不将该 IPK 安装到本次固件。'
+            [[ "$HONK_ENABLED" != true ]] || echo "- Honk：\`$HONK_ASSET_NAME\`；核心 SHA-256：\`$HONK_BIN_SHA\`"
+            [[ "$DAE_ENABLED" != true ]] || echo "- DAE：\`$DAE_ASSET_NAME\`；核心 SHA-256：\`$DAE_BIN_SHA\`"
+            echo '- 已验证：上游 Release SHA-256、x86_64 ELF、静态链接。'
+            echo '- 已将核心包 Build/Compile 改为只检查预编译文件，不允许回退源码编译。'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: 按需安装 FlowCone 的稳定 Rust 工具链
+        if: steps.config.outputs.flowcone_enabled == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
           targets: x86_64-unknown-linux-musl
 
-      - name: 计算所选核心的工具链缓存键
-        id: core_cache_key
-        working-directory: /mnt/workdir/openwrt
-        shell: bash
-        env:
-          BASE_CACHE_KEY: ${{ steps.honk_cache_key.outputs.key }}
-          HONK_MODE: ${{ steps.config.outputs.honk_mode }}
-          HONK_ENABLED: ${{ steps.config.outputs.honk_enabled }}
-          DAE_ENABLED: ${{ steps.config.outputs.dae_enabled }}
-        run: |
-          set -euo pipefail
-          ZIG_CACHE_VERSION='未使用'
-          ZIG_REQUESTED='未使用'
-          CARGO_ZIGBUILD_VERSION='未使用'
-          if [[ "$HONK_MODE" == openwrt-honk ]]; then
-            ZIG_REQUESTED="$(sed -n 's/^ZIG_VERSION=//p' package/deng/openwrt-honk/ci/pins.env | head -n1)"
-          elif [[ "$HONK_MODE" == daeuniverse && "$HONK_ENABLED" == true ]]; then
-            ZIG_REQUESTED='latest'
-          fi
-          ZIG_CACHE_VERSION="$ZIG_REQUESTED"
-          if [[ "$ZIG_REQUESTED" == latest ]]; then
-            ZIG_CACHE_VERSION="$(python3 - <<'PYZIG'
-          import json, re, urllib.request
-          with urllib.request.urlopen('https://ziglang.org/download/index.json', timeout=30) as r:
-              index = json.load(r)
-          versions = [v for v in index if re.fullmatch(r'\d+\.\d+\.\d+', v) and 'x86_64-linux' in index[v]]
-          if not versions:
-              raise SystemExit('Zig 官方索引中没有可用的 x86_64 Linux 稳定版')
-          print(max(versions, key=lambda v: tuple(int(x) for x in v.split('.'))))
-          PYZIG
-            )"
-          fi
-          if [[ "$HONK_MODE" == daeuniverse && "$HONK_ENABLED" == true ]]; then
-            CARGO_ZIGBUILD_VERSION="$(python3 - <<'PYCRATE'
-          import json, re, urllib.request
-          request = urllib.request.Request(
-              'https://crates.io/api/v1/crates/cargo-zigbuild',
-              headers={'User-Agent': 'ImmortalWrt-GitHub-Actions/1.0 (build workflow)'}
-          )
-          with urllib.request.urlopen(request, timeout=30) as response:
-              data = json.load(response)
-          crate = data.get('crate', {})
-          version = crate.get('max_stable_version') or crate.get('newest_version')
-          if not version or not re.fullmatch(r'\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?', version):
-              raise SystemExit('无法从 crates.io 解析 cargo-zigbuild 稳定版本')
-          print(version)
-          PYCRATE
-            )"
-          fi
-          GO_VERSION_NOW="$(go version)"
-          CLANG_VERSION_NOW="$(clang --version | head -n1)"
-          if command -v rustc >/dev/null 2>&1; then
-            RUST_VERSION_NOW="$(rustc --version)"
-          else
-            RUST_VERSION_NOW='未安装（所选组件不需要 Rust）'
-          fi
-          CACHE_SEED="${BASE_CACHE_KEY}|${HONK_MODE}|${HONK_ENABLED}|${DAE_ENABLED}|${ZIG_CACHE_VERSION}|${CARGO_ZIGBUILD_VERSION}|${GO_VERSION_NOW}|${CLANG_VERSION_NOW}|${RUST_VERSION_NOW}"
-          CORE_CACHE_KEY="$(printf '%s' "$CACHE_SEED" | sha256sum | awk '{print $1}')"
-          echo "key=$CORE_CACHE_KEY" >> "$GITHUB_OUTPUT"
-          echo "zig_version=$ZIG_CACHE_VERSION" >> "$GITHUB_OUTPUT"
-          echo "cargo_zigbuild_version=$CARGO_ZIGBUILD_VERSION" >> "$GITHUB_OUTPUT"
-          {
-            echo '### 核心缓存环境'
-            echo "- 所选模式：\`$HONK_MODE\`"
-            echo "- Honk / DAE：\`$HONK_ENABLED\` / \`$DAE_ENABLED\`"
-            echo "- Zig 缓存版本：\`$ZIG_CACHE_VERSION\`"
-            echo "- cargo-zigbuild 缓存版本：\`$CARGO_ZIGBUILD_VERSION\`"
-            echo "- Go：\`$GO_VERSION_NOW\`"
-            echo "- Clang：\`$CLANG_VERSION_NOW\`"
-            echo "- Rust 主机工具链：\`$RUST_VERSION_NOW\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: 恢复 Go / Cargo 工具依赖缓存
+      - name: 缓存 FlowCone Cargo 依赖
+        if: steps.config.outputs.flowcone_enabled == 'true'
         uses: actions/cache@v5
         with:
           path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
             ~/.cargo/registry
             ~/.cargo/git
-            ~/.cargo/bin
-          key: ${{ runner.os }}-compiler-deps-${{ steps.honk_cache_key.outputs.key }}
+          key: ${{ runner.os }}-flowcone-cargo-${{ hashFiles('package/deng/luci-app-flowcone/**/Cargo.lock', 'package/deng/luci-app-flowcone/**/*.toml') }}
           restore-keys: |
-            ${{ runner.os }}-compiler-deps-
+            ${{ runner.os }}-flowcone-cargo-
 
-      - name: 恢复 Honk / DAE 核心构建缓存
-        if: steps.config.outputs.honk_enabled == 'true' || steps.config.outputs.dae_enabled == 'true'
-        uses: actions/cache@v5
-        with:
-          path: |
-            /mnt/workdir/openwrt/package/deng/daeuniverse/honk/honk-src
-            /mnt/workdir/openwrt/package/deng/daeuniverse/honk/.cache
-            /mnt/workdir/openwrt/package/deng/daeuniverse/honk/files/honk-core.bin
-            /mnt/workdir/openwrt/package/deng/daeuniverse/honk/files/honk-core.bin.stamp
-            /mnt/workdir/openwrt/package/deng/daeuniverse/honk/files/honk-core.bin.ci-toolchain
-            /mnt/workdir/openwrt/package/deng/daeuniverse/dae/dae-src
-            /mnt/workdir/openwrt/package/deng/daeuniverse/dae/target/sources
-            /mnt/workdir/openwrt/package/deng/daeuniverse/dae/files/dae.bin
-            /mnt/workdir/openwrt/package/deng/daeuniverse/dae/files/dae.bin.stamp
-            /mnt/workdir/openwrt/package/deng/daeuniverse/dae/files/dae.bin.ci-toolchain
-          key: ${{ runner.os }}-core-build-${{ steps.honk_cache_key.outputs.key }}-${{ steps.core_cache_key.outputs.key }}
-          # 核心缓存不设置 restore-keys，避免把其他 Rust/LLVM/Zig 版本的 target 混入当前构建。
-
-      - name: 恢复匹配版本的 Rust 工具链缓存
-        if: steps.config.outputs.honk_enabled == 'true' || steps.config.outputs.flowcone_enabled == 'true'
-        uses: actions/cache@v5
-        with:
-          path: ~/.rustup/toolchains
-          # 不设置 restore-keys：Rust 工具链必须与当前版本指纹完全一致，不能覆盖新安装的 stable。
-          key: ${{ runner.os }}-honk-rustup-${{ steps.core_cache_key.outputs.key }}
-
-      - name: 按上游锁定版本预编译 Honk / DAE 核心
-        id: core
-        if: steps.config.outputs.honk_enabled == 'true' || steps.config.outputs.dae_enabled == 'true'
+      - name: 修复 FlowCone Rust linker 与 ccache 兼容性
         working-directory: /mnt/workdir/openwrt
         shell: bash
-        env:
-          DAE_REQUIRED_GO: ${{ steps.dae_go_source.outputs.go_version }}
         run: |
           set -euo pipefail
-          OPENWRT_HONK="$PWD/package/deng/openwrt-honk"
-          DAEUNIVERSE="$PWD/package/deng/daeuniverse"
-          PLANNED_ZIG_VERSION='${{ steps.core_cache_key.outputs.zig_version }}'
-          PLANNED_CARGO_ZIGBUILD_VERSION='${{ steps.core_cache_key.outputs.cargo_zigbuild_version }}'
-          mkdir -p logs "$HOME/.cargo/bin"
-          export CARGO_HOME="$HOME/.cargo"
-          export PATH="$CARGO_HOME/bin:$PATH"
-
-          # 按官方下载索引安装 Zig；固定版本和 latest 都必须校验官方 SHA-256。
-          # 函数在当前 Shell 中导出 PATH，不能使用命令替换调用，否则 PATH 会丢失。
-          install_zig() {
-            local requested="$1"
-            local zig_info actual_version url sha zig_root archive
-            mapfile -t zig_info < <(python3 - "$requested" <<'PYZIG'
-          import json, re, sys, urllib.request
-          requested = sys.argv[1]
-          with urllib.request.urlopen('https://ziglang.org/download/index.json', timeout=30) as r:
-              index = json.load(r)
-          if requested == 'latest':
-              versions = [v for v in index if re.fullmatch(r'\d+\.\d+\.\d+', v) and 'x86_64-linux' in index[v]]
-              if not versions:
-                  raise SystemExit('Zig 官方索引中没有可用的 x86_64 Linux 稳定版')
-              version = max(versions, key=lambda v: tuple(int(x) for x in v.split('.')))
-          else:
-              version = requested
-          if version not in index or 'x86_64-linux' not in index[version]:
-              raise SystemExit(f'Zig {version} 没有 x86_64-linux 官方构建')
-          entry = index[version]['x86_64-linux']
-          print(version)
-          print(entry['tarball'])
-          print(entry['shasum'])
-          PYZIG
-            )
-            if [[ "${#zig_info[@]}" -lt 3 ]]; then
-              echo '错误：无法解析 Zig 官方下载索引。' >&2
-              return 1
-            fi
-            actual_version="${zig_info[0]}"
-            url="${zig_info[1]}"
-            sha="${zig_info[2]}"
-            zig_root="$RUNNER_TEMP/zig-$actual_version"
-            archive="$RUNNER_TEMP/zig-$actual_version.tar.xz"
-            if [[ -x "$zig_root/zig" ]] && [[ "$("$zig_root/zig" version)" != "$actual_version" ]]; then
-              rm -rf "$zig_root"
-            fi
-            if [[ ! -x "$zig_root/zig" ]]; then
-              rm -f "$archive"
-              curl -fL --retry 5 --retry-delay 5 --retry-all-errors "$url" -o "$archive"
-              echo "$sha  $archive" | sha256sum -c -
-              mkdir -p "$zig_root"
-              tar -xJf "$archive" --strip-components=1 -C "$zig_root"
-            fi
-            [[ "$("$zig_root/zig" version)" == "$actual_version" ]]
-            export PATH="$zig_root:$PATH"
-            echo "$zig_root" >> "$GITHUB_PATH"
-            ZIG_RESOLVED_VERSION="$actual_version"
-            echo "Zig 已就绪：$actual_version（官方 SHA-256 验证通过）"
-          }
-
-          HONK_MODE='${{ steps.config.outputs.honk_mode }}'
-          HONK_ENABLED='${{ steps.config.outputs.honk_enabled }}'
-          DAE_ENABLED='${{ steps.config.outputs.dae_enabled }}'
-          BPF_LINKER_VERSION=''
-          BPF_LINKER_SHA256=''
-          ZIG_VERSION=''
-          HONK_CORE_COMMIT=''
-          DAE_CORE_COMMIT=''
-          RUST_CHANNEL=''
-          EBPF_CHANNEL=''
-          RUST_VERSION=''
-          EBPF_RUST_VERSION=''
-          DAE_GO_VERSION=''
-          CLANG_VERSION=''
-          CARGO_ZIGBUILD_VERSION='未使用'
-
-          if [[ "$HONK_MODE" == openwrt-honk ]]; then
-            echo '=== 使用 openwrt-honk 上游 CI 构建环境 ==='
-            PINS="$OPENWRT_HONK/ci/pins.env"
-            get_pin() { sed -n "s/^$1=//p" "$PINS" | head -n1; }
-            ZIG_PIN="$(get_pin ZIG_VERSION)"
-            if [[ "$ZIG_PIN" == latest ]]; then ZIG_PIN="$PLANNED_ZIG_VERSION"; fi
-            [[ "$ZIG_PIN" == "$PLANNED_ZIG_VERSION" ]] || {
-              echo '错误：openwrt-honk 的 Zig pin 与缓存阶段解析结果不一致。' >&2
-              exit 1
-            }
-            BPF_LINKER_VERSION="$(get_pin BPF_LINKER_VERSION)"
-            BPF_LINKER_SHA256="$(get_pin BPF_LINKER_SHA256)"
-            HONK_CORE_COMMIT="$(get_pin CORE_COMMIT)"
-            MAKEFILE_CORE_COMMIT="$(sed -n 's/^CORE_COMMIT:=//p' "$OPENWRT_HONK/honk/Makefile" | head -n1)"
-            [[ -n "$ZIG_PIN" && -n "$BPF_LINKER_VERSION" && -n "$BPF_LINKER_SHA256" && -n "$HONK_CORE_COMMIT" ]]
-            [[ "$BPF_LINKER_SHA256" =~ ^[[:xdigit:]]{64}$ ]] || {
-              echo '错误：openwrt-honk pins.env 中的 bpf-linker SHA-256 格式不正确。' >&2
-              exit 1
-            }
-            [[ "$MAKEFILE_CORE_COMMIT" == "$HONK_CORE_COMMIT" ]] || {
-              echo '错误：openwrt-honk 的 pins.env 与 honk/Makefile 核心提交不一致。' >&2
-              exit 1
-            }
-
-            # 上游检查脚本验证 package metadata、Doona 资源、核心 commit 与 SHA 配置。
-            bash "$OPENWRT_HONK/scripts/check.sh" 2>&1 | tee logs/honk-openwrt-source-check.log
-            install_zig "$ZIG_PIN"
-            ZIG_VERSION="$ZIG_RESOLVED_VERSION"
-            CLANG_VERSION="$(clang --version | head -n1)"
-
-            echo '正在运行上游 ci/build-core.sh（x86_64 / stable lane）……'
-            if ! (
-              cd "$OPENWRT_HONK"
-              export CORE_LANE=stable
-              export CORE_ARCHS=x86_64
-              export HONK_CACHE_DIR="$OPENWRT_HONK/artifacts/cache"
-              export HONK_WORK_DIR="$OPENWRT_HONK/.cache/core-work-stable"
-              export CARGO_HOME="$HOME/.cargo"
-              export PATH="$CARGO_HOME/bin:$PATH"
-              bash ci/build-core.sh
-            ) 2>&1 | tee logs/honk-openwrt-core-build.log; then
-              echo '错误：openwrt-honk 上游核心构建脚本失败。' >&2
-              exit 1
-            fi
-
-            STAGE_MK="$OPENWRT_HONK/honk/generated-stage.mk"
-            ASSET="$(sed -n 's/^HONK_ASSET_X86_64:=//p' "$STAGE_MK" | tail -n1)"
-            EXPECTED_SHA="$(sed -n 's/^HONK_HASH_X86_64:=//p' "$STAGE_MK" | tail -n1)"
-            [[ -n "$ASSET" && -n "$EXPECTED_SHA" ]]
-            ARCHIVE="$OPENWRT_HONK/artifacts/cache/$ASSET"
-            test -s "$ARCHIVE"
-            echo "$EXPECTED_SHA  $ARCHIVE" | sha256sum -c -
-            install -m 0644 "$ARCHIVE" "dl/$ASSET"
-            echo "$EXPECTED_SHA  dl/$ASSET" | sha256sum -c -
-
-            CORE_SRC="$OPENWRT_HONK/.cache/core-work-stable/source"
-            RUST_CHANNEL="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' "$CORE_SRC/rust-toolchain.toml" | head -n1)"
-            EBPF_CHANNEL="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' "$CORE_SRC/crates/honk-ebpf/rust-toolchain.toml" | head -n1)"
-            [[ -n "$RUST_CHANNEL" && -n "$EBPF_CHANNEL" ]]
-            RUST_VERSION="$(rustup run "$RUST_CHANNEL" rustc --version)"
-            EBPF_RUST_VERSION="$(rustup run "$EBPF_CHANNEL" rustc --version)"
-
-          elif [[ "$HONK_MODE" == daeuniverse ]]; then
-            echo '=== 使用 daeuniverse/honk 按源码 commit 锁定的构建环境 ==='
-
-            if [[ "$HONK_ENABLED" == true ]]; then
-              HONK_MAKEFILE="$DAEUNIVERSE/honk/Makefile"
-              HONK_SRC_URL="$(sed -n 's/^[[:space:]]*HONK_SRC_URL:=//p' "$HONK_MAKEFILE" | head -n1)"
-              HONK_CORE_COMMIT="$(sed -n 's/^[[:space:]]*HONK_SRC_VERSION:=//p' "$HONK_MAKEFILE" | head -n1)"
-              [[ -n "$HONK_SRC_URL" && -n "$HONK_CORE_COMMIT" ]]
-              HONK_SRC_DIR="$DAEUNIVERSE/honk/honk-src"
-
-              if [[ -d "$HONK_SRC_DIR/.git" ]]; then
-                CURRENT_URL="$(git -C "$HONK_SRC_DIR" remote get-url origin)"
-                CURRENT_COMMIT="$(git -C "$HONK_SRC_DIR" rev-parse HEAD)"
-                if [[ "${CURRENT_URL%.git}" != "${HONK_SRC_URL%.git}" || "$CURRENT_COMMIT" != "$HONK_CORE_COMMIT" ]]; then
-                  rm -rf "$HONK_SRC_DIR"
-                fi
-              elif [[ -e "$HONK_SRC_DIR" ]]; then
-                rm -rf "$HONK_SRC_DIR"
-              fi
-              if [[ ! -d "$HONK_SRC_DIR/.git" ]]; then
-                mkdir -p "$(dirname "$HONK_SRC_DIR")"
-                HONK_TMP="$(mktemp -d "${HONK_SRC_DIR}.XXXXXX")"
-                if ! git init -q "$HONK_TMP" || \
-                   ! git -C "$HONK_TMP" remote add origin "$HONK_SRC_URL" || \
-                   ! git -C "$HONK_TMP" fetch --depth=1 origin "$HONK_CORE_COMMIT" || \
-                   ! git -C "$HONK_TMP" checkout -q --detach FETCH_HEAD; then
-                  rm -rf "$HONK_TMP"
-                  echo '错误：无法获取 Makefile 锁定的 Honk 源码提交。' >&2
-                  exit 1
-                fi
-                mv "$HONK_TMP" "$HONK_SRC_DIR"
-              fi
-              [[ "$(git -C "$HONK_SRC_DIR" rev-parse HEAD)" == "$HONK_CORE_COMMIT" ]]
-
-              # 该脚本读取指定 Honk commit 的 .github/ci/pins.env，禁止跨 commit 借用 linker pin。
-              TOOLCHAIN_INFO="$(bash "$DAEUNIVERSE/honk/honk_toolchain.sh" --src "$HONK_SRC_DIR" "$HONK_MAKEFILE")"
-              HELPER_SRC_URL=''
-              HELPER_SRC_VERSION=''
-              BPF_LINKER_VERSION=''
-              BPF_LINKER_SHA256=''
-              ZIG_REQUEST=''
-              # 上游辅助脚本只应返回五个已知键值；逐项解析，避免 eval 执行外部输出。
-              while IFS='=' read -r pin_key pin_value; do
-                [[ -n "$pin_key" ]] || continue
-                case "$pin_key" in
-                  HONK_SRC_URL) HELPER_SRC_URL="$pin_value" ;;
-                  HONK_SRC_VERSION) HELPER_SRC_VERSION="$pin_value" ;;
-                  BPF_LINKER_VERSION) BPF_LINKER_VERSION="$pin_value" ;;
-                  BPF_LINKER_SHA256) BPF_LINKER_SHA256="$pin_value" ;;
-                  ZIG_VERSION) ZIG_REQUEST="$pin_value" ;;
-                  *) echo "错误：honk_toolchain.sh 返回了未知字段：$pin_key" >&2; exit 1 ;;
-                esac
-              done <<< "$TOOLCHAIN_INFO"
-              [[ "$HELPER_SRC_VERSION" == "$HONK_CORE_COMMIT" && "${HELPER_SRC_URL%.git}" == "${HONK_SRC_URL%.git}" ]] || {
-                echo '错误：honk_toolchain.sh 返回的源码 pin 与包 Makefile 不一致。' >&2
-                exit 1
-              }
-              BPF_LINKER_VERSION="${BPF_LINKER_VERSION:?上游没有提供 BPF_LINKER_VERSION}"
-              BPF_LINKER_SHA256="${BPF_LINKER_SHA256:?上游没有提供 BPF_LINKER_SHA256}"
-              [[ "$BPF_LINKER_SHA256" =~ ^[[:xdigit:]]{64}$ ]] || {
-                echo '错误：上游 bpf-linker SHA-256 格式不正确。' >&2
-                exit 1
-              }
-              ZIG_REQUEST="${ZIG_REQUEST:-latest}"
-              if [[ "$ZIG_REQUEST" == latest ]]; then
-                [[ -n "$PLANNED_ZIG_VERSION" && "$PLANNED_ZIG_VERSION" != '未使用' ]] || {
-                  echo '错误：缓存阶段没有解析出可用的 Zig 稳定版本。' >&2
-                  exit 1
-                }
-                ZIG_REQUEST="$PLANNED_ZIG_VERSION"
-              fi
-              install_zig "$ZIG_REQUEST"
-              ZIG_VERSION="$ZIG_RESOLVED_VERSION"
-              CLANG_VERSION="$(clang --version | head -n1)"
-
-              # 上游 helper 使用 cargo-zigbuild；其 Makefile 未固定版本。
-              # 本工作流在缓存阶段解析 crates.io 最新稳定版，按精确版本安装并纳入缓存指纹。
-              [[ -n "$PLANNED_CARGO_ZIGBUILD_VERSION" && "$PLANNED_CARGO_ZIGBUILD_VERSION" != '未使用' ]] || {
-                echo '错误：缓存阶段没有解析出 cargo-zigbuild 稳定版本。' >&2
-                exit 1
-              }
-              CURRENT_CARGO_ZIGBUILD=''
-              if command -v cargo-zigbuild >/dev/null 2>&1; then
-                CURRENT_CARGO_ZIGBUILD="$(cargo-zigbuild --version 2>&1 || true)"
-              fi
-              if [[ "$CURRENT_CARGO_ZIGBUILD" != "cargo-zigbuild $PLANNED_CARGO_ZIGBUILD_VERSION" ]]; then
-                echo "正在安装 cargo-zigbuild ${PLANNED_CARGO_ZIGBUILD_VERSION}（锁定版本与依赖）……"
-                cargo install --locked --force --version "$PLANNED_CARGO_ZIGBUILD_VERSION" cargo-zigbuild
-              fi
-              if ! CARGO_ZIGBUILD_VERSION="$(cargo-zigbuild --version 2>&1)"; then
-                echo '错误：cargo-zigbuild 已安装，但直接执行版本检查失败。' >&2
-                printf '%s\n' "$CARGO_ZIGBUILD_VERSION" >&2
-                exit 1
-              fi
-              [[ "$CARGO_ZIGBUILD_VERSION" == "cargo-zigbuild $PLANNED_CARGO_ZIGBUILD_VERSION" ]] || {
-                echo "错误：cargo-zigbuild 版本不匹配，期望 ${PLANNED_CARGO_ZIGBUILD_VERSION}，实际 ${CARGO_ZIGBUILD_VERSION:-无法读取}。" >&2
-                exit 1
-              }
-
-              RUST_CHANNEL="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' "$HONK_SRC_DIR/rust-toolchain.toml" | head -n1)"
-              EBPF_CHANNEL="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' "$HONK_SRC_DIR/crates/honk-ebpf/rust-toolchain.toml" | head -n1)"
-              [[ -n "$RUST_CHANNEL" && -n "$EBPF_CHANNEL" ]]
-              rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
-              rustup target add --toolchain "$RUST_CHANNEL" x86_64-unknown-linux-musl
-              rustup toolchain install "$EBPF_CHANNEL" --profile minimal --component rust-src --component llvm-tools
-
-              BPF_CACHE="$DAEUNIVERSE/honk/.cache"
-              mkdir -p "$BPF_CACHE"
-              BPF_ARCHIVE="$BPF_CACHE/bpf-linker-${BPF_LINKER_VERSION}-x86_64-unknown-linux-musl.tar.zst"
-              BPF_URL="https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
-              if [[ ! -s "$BPF_ARCHIVE" ]] || ! echo "$BPF_LINKER_SHA256  $BPF_ARCHIVE" | sha256sum -c --status; then
-                rm -f "$BPF_ARCHIVE"
-                curl -fL --retry 5 --retry-delay 5 --retry-all-errors "$BPF_URL" -o "$BPF_ARCHIVE"
-              fi
-              echo "$BPF_LINKER_SHA256  $BPF_ARCHIVE" | sha256sum -c -
-              zstd -dc "$BPF_ARCHIVE" | tar -xf - -C "$CARGO_HOME/bin"
-              chmod +x "$CARGO_HOME/bin/bpf-linker"
-              BPF_LINKER_REPORTED="$(bpf-linker --version 2>&1 | head -n1)"
-              case "$BPF_LINKER_REPORTED" in
-                "bpf-linker $BPF_LINKER_VERSION"|"bpf-linker 0.0.0") ;;
-                *) echo "错误：bpf-linker 自报版本异常：$BPF_LINKER_REPORTED" >&2; exit 1 ;;
-              esac
-
-              RUST_VERSION="$(rustup run "$RUST_CHANNEL" rustc --version)"
-              EBPF_RUST_VERSION="$(rustup run "$EBPF_CHANNEL" rustc --version)"
-              HONK_META_FILE="$DAEUNIVERSE/honk/files/honk-core.bin.ci-toolchain"
-              HONK_META_HASH="$({
-                printf '%s\n' \
-                  "honk_commit=$HONK_CORE_COMMIT" \
-                  "rust_channel=$RUST_CHANNEL" "rust=$RUST_VERSION" \
-                  "ebpf_channel=$EBPF_CHANNEL" "ebpf_rust=$EBPF_RUST_VERSION" \
-                  "bpf_linker=$BPF_LINKER_VERSION" "bpf_sha256=$BPF_LINKER_SHA256" \
-                  "zig=$ZIG_VERSION" "cargo_zigbuild=$CARGO_ZIGBUILD_VERSION" \
-                  "clang=$CLANG_VERSION" "target=x86_64-unknown-linux-musl" \
-                  "flags=ebpf,rprx,clash-api,native-api,jemalloc"
-                sha256sum "$HONK_SRC_DIR/Cargo.lock" "$HONK_SRC_DIR/crates/honk-ebpf/Cargo.lock" \
-                  "$HONK_SRC_DIR/rust-toolchain.toml" \
-                  "$HONK_SRC_DIR/crates/honk-ebpf/rust-toolchain.toml" \
-                  "$HONK_SRC_DIR/.github/ci/pins.env" \
-                  "$HONK_MAKEFILE" "$DAEUNIVERSE/honk/build_honk_core.sh" \
-                  "$DAEUNIVERSE/honk/honk_toolchain.sh"
-              } | sha256sum | awk '{print $1}')"
-
-              HONK_BIN="$DAEUNIVERSE/honk/files/honk-core.bin"
-              if [[ ! -s "$HONK_BIN" || ! -s "$HONK_BIN.stamp" || ! -s "$HONK_META_FILE" || \
-                    "$(cat "$HONK_META_FILE" 2>/dev/null || true)" != "$HONK_META_HASH" ]]; then
-                echo 'Honk 工具链指纹不匹配：清除旧核心与 Cargo target，防止复用旧 LLVM/eBPF 产物。'
-                rm -f "$HONK_BIN" "$HONK_BIN.stamp" "$HONK_META_FILE"
-                rm -rf "$HONK_SRC_DIR/target" "$HONK_SRC_DIR/crates/honk-ebpf/target"
-              fi
-              echo '正在预编译 Honk eBPF 与静态核心……'
-              if ! bash "$DAEUNIVERSE/honk/build_honk_core.sh" --if-needed x86_64 \
-                "$HONK_BIN" "$HONK_SRC_DIR" 2>&1 | tee logs/honk-daeuniverse-core-build.log; then
-                echo '错误：daeuniverse Honk 上游核心构建脚本失败。' >&2
-                exit 1
-              fi
-              test -s "$HONK_BIN"
-              test -s "$HONK_BIN.stamp"
-              printf '%s\n' "$HONK_META_HASH" > "$HONK_META_FILE"
-            else
-              echo 'Honk 核心未选中：跳过 nightly Rust、Zig 和 bpf-linker 安装。'
-            fi
-
-            if [[ "$DAE_ENABLED" == true ]]; then
-              DAE_MAKEFILE="$DAEUNIVERSE/dae/Makefile"
-              DAE_SRC_URL="$(sed -n 's/^[[:space:]]*DAE_SRC_URL:=//p' "$DAE_MAKEFILE" | head -n1)"
-              DAE_CORE_COMMIT="$(sed -n 's/^[[:space:]]*DAE_SRC_VERSION:=//p' "$DAE_MAKEFILE" | head -n1)"
-              [[ -n "$DAE_SRC_URL" && -n "$DAE_CORE_COMMIT" ]]
-
-              BPF_CLANG="$(command -v clang || command -v clang-18 || command -v clang-17 || command -v clang-16)"
-              CLANG_VERSION="$("$BPF_CLANG" --version | head -n1)"
-              BPF_STRIP="$(command -v llvm-strip || command -v llvm-strip-18 || command -v llvm-strip-17 || command -v llvm-strip-16 || true)"
-              STRIP_VERSION='未安装（使用上游 no-strip 回退）'
-              if [[ -n "$BPF_STRIP" ]]; then
-                STRIP_VERSION="$("$BPF_STRIP" --version | head -n1)"
-                export BPF_STRIP
-              fi
-              export BPF_CLANG
-              DAE_GO_VERSION="$(go version)"
-              if [[ -n "$DAE_REQUIRED_GO" ]]; then
-                ACTUAL_GO="$(go env GOVERSION | sed 's/^go//')"
-                python3 - "$DAE_REQUIRED_GO" "$ACTUAL_GO" <<'PYDAEGO'
-          import sys
-          def version(value):
-              parts = [int(item) for item in value.split('.')]
-              return tuple((parts + [0, 0, 0])[:3])
-          required, actual = sys.argv[1:]
-          if version(actual) < version(required):
-              raise SystemExit(f'错误：DAE 构建前检查发现 Go {actual} 低于要求的 Go {required}')
-          print(f'DAE Go 版本满足要求：{actual} >= {required}')
-          PYDAEGO
-              fi
-              DAE_META_FILE="$DAEUNIVERSE/dae/files/dae.bin.ci-toolchain"
-              DAE_META_HASH="$({
-                printf '%s\n' \
-                  "dae_commit=$DAE_CORE_COMMIT" \
-                  "go=$DAE_GO_VERSION" \
-                  "go_required=$DAE_REQUIRED_GO" \
-                  "clang=$CLANG_VERSION" \
-                  "llvm_strip=$STRIP_VERSION" \
-                  "go_toolchain=$GOTOOLCHAIN"
-                sha256sum "$DAE_MAKEFILE" "$DAEUNIVERSE/dae/build_dae_core.sh"
-              } | sha256sum | awk '{print $1}')"
-
-              DAE_BIN="$DAEUNIVERSE/dae/files/dae.bin"
-              if [[ ! -s "$DAE_BIN" || ! -s "$DAE_BIN.stamp" || ! -s "$DAE_META_FILE" || \
-                    "$(cat "$DAE_META_FILE" 2>/dev/null || true)" != "$DAE_META_HASH" ]]; then
-                rm -f "$DAE_BIN" "$DAE_BIN.stamp" "$DAE_META_FILE"
-              fi
-              echo '正在预编译 DAE 核心（Go + Clang/eBPF）……'
-              if ! bash "$DAEUNIVERSE/dae/build_dae_core.sh" --if-needed x86_64 \
-                "$DAE_BIN" 2>&1 | tee logs/dae-daeuniverse-core-build.log; then
-                echo '错误：daeuniverse DAE 上游核心构建脚本失败。' >&2
-                exit 1
-              fi
-              test -s "$DAE_BIN"
-              test -s "$DAE_BIN.stamp"
-              printf '%s\n' "$DAE_META_HASH" > "$DAE_META_FILE"
-            else
-              echo 'DAE 核心未选中：跳过 Go/eBPF 核心预编译。'
-            fi
+          MAKEFILE=package/deng/luci-app-flowcone/openwrt/flowcone/Makefile
+          if [[ ! -f "$MAKEFILE" ]] || ! grep -Eq '^CONFIG_PACKAGE_(flowcone|luci-app-flowcone)=(y|m)$' .config; then
+            echo '未选择 FlowCone，跳过 Rust linker 修复。'
+            exit 0
           fi
+          grep -Eq '^[[:space:]]*export[[:space:]]+TARGET_CC_NOCACHE' rules.mk || {
+            echo '错误：OpenWrt rules.mk 未提供 TARGET_CC_NOCACHE。' >&2; exit 1;
+          }
+          python3 - "$MAKEFILE" <<'PYPATCH'
+          from pathlib import Path
+          import sys
+          p = Path(sys.argv[1])
+          text = p.read_text(encoding="utf-8")
+          old = 'export CARGO_TARGET_$(RUST_TARGET_UPPER)_LINKER="$(TARGET_CC)";'
+          new = 'export CARGO_TARGET_$(RUST_TARGET_UPPER)_LINKER="$(TARGET_CC_NOCACHE)";'
+          if text.count(old) == 1:
+              text = text.replace(old, new, 1)
+          elif text.count(new) != 1:
+              raise SystemExit("FlowCone linker 配置与预期不符，拒绝盲目修改。")
+          p.write_text(text, encoding="utf-8")
+          PYPATCH
+          grep -Fq 'CARGO_TARGET_$(RUST_TARGET_UPPER)_LINKER="$(TARGET_CC_NOCACHE)"' "$MAKEFILE" || {
+            echo '错误：FlowCone linker 修复验证失败。' >&2; exit 1;
+          }
+          echo 'FlowCone linker 已使用 TARGET_CC_NOCACHE；C/C++ 仍可使用 ccache。' >> "$GITHUB_STEP_SUMMARY"
 
-          {
-            echo "honk_core_commit=$HONK_CORE_COMMIT"
-            echo "dae_core_commit=$DAE_CORE_COMMIT"
-            echo "bpf_linker_version=$BPF_LINKER_VERSION"
-            echo "bpf_linker_sha256=$BPF_LINKER_SHA256"
-            echo "cargo_zigbuild_version=$CARGO_ZIGBUILD_VERSION"
-            echo "zig_version=$ZIG_VERSION"
-            echo "rust_channel=$RUST_CHANNEL"
-            echo "ebpf_channel=$EBPF_CHANNEL"
-            echo "rust_version=$RUST_VERSION"
-            echo "ebpf_rust_version=$EBPF_RUST_VERSION"
-            echo "dae_go_version=$DAE_GO_VERSION"
-            echo "dae_go_required_version=$DAE_REQUIRED_GO"
-            echo "clang_version=$CLANG_VERSION"
-          } >> "$GITHUB_OUTPUT"
-          {
-            echo '### 核心预编译工具链'
-            echo "- 组件路径：\`$HONK_MODE\`"
-            echo "- Honk 核心：\`$HONK_ENABLED\`；DAE 核心：\`$DAE_ENABLED\`"
-            echo "- Honk 源码提交：\`${HONK_CORE_COMMIT:-未启用}\`"
-            echo "- DAE 源码提交：\`${DAE_CORE_COMMIT:-未启用}\`"
-            echo "- Rust stable：\`${RUST_CHANNEL:-未使用}\`（${RUST_VERSION:-未使用}）；eBPF nightly：\`${EBPF_CHANNEL:-未使用}\`（${EBPF_RUST_VERSION:-未使用}）"
-            echo "- bpf-linker：\`${BPF_LINKER_VERSION:-未使用}\`（按上游 SHA-256 锁定）"
-            echo "- cargo-zigbuild：\`${CARGO_ZIGBUILD_VERSION:-未使用}\`"
-            echo "- Zig：\`${ZIG_VERSION:-未使用}\`（按官方索引 SHA-256 验证）"
-            echo "- Go：\`${DAE_GO_VERSION:-未使用}\`；Clang：\`${CLANG_VERSION:-未使用}\`"
-            echo '- DAEUniverse 二进制缓存同时校验上游 `.stamp` 与工作流工具链指纹（包含 cargo-zigbuild 版本）。'
-            if [[ "$HONK_MODE" == openwrt-honk ]]; then
-              echo '- 注意：openwrt-honk 上游 stable 核心面向 Linux 6.12 及以上内核；请确认固件内核版本满足上游要求。'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: 下载软件包源码
+      - name: 下载 OpenWrt 软件包源码与预编译核心归档
         id: download
         working-directory: /mnt/workdir/openwrt
         shell: bash
         run: |
           set -euo pipefail
           JOBS="$(nproc)"
-          echo "正在使用 ${JOBS} 个并行任务下载软件包源码……"
+          echo "正在使用 ${JOBS} 个并行任务下载源码和上游预编译归档……"
           if ! make download -j"$JOBS" V=s 2>&1 | tee logs/download.log; then
-            echo '软件包源码下载失败；以下文件可能不完整：' >&2
+            echo '错误：OpenWrt 下载阶段失败。' >&2
             find dl -type f -size -1k -print -exec ls -lh {} \; || true
             exit 1
           fi
           find -L dl -type f -size -1k -print -delete || true
+
+          # kenzok8 的 honk 包在原生 Makefile 中配置 PKG_SOURCE + PKG_HASH。
+          if [[ '${{ steps.config.outputs.honk_mode }}' == openwrt-honk ]]; then
+            CORE_COMMIT="$(sed -n 's/^CORE_COMMIT:=//p' package/deng/openwrt-honk/honk/Makefile | head -n1)"
+            CORE_ARCHIVE="honk-core-${CORE_COMMIT}-x86_64.tar.gz"
+            [[ -n "$CORE_COMMIT" && -s "dl/$CORE_ARCHIVE" ]] || {
+              echo "错误：未下载 kenzok8 上游预编译核心归档：$CORE_ARCHIVE" >&2
+              tail -n 100 logs/download.log >&2 || true
+              exit 1
+            }
+            echo "已获取 kenzok8 预编译核心：$CORE_ARCHIVE"
+            echo "openwrt_honk_core_commit=$CORE_COMMIT" >> "$GITHUB_OUTPUT"
+            echo "openwrt_honk_core_archive=$CORE_ARCHIVE" >> "$GITHUB_OUTPUT"
+          fi
           echo 'download_ok=true' >> "$GITHUB_OUTPUT"
 
-      - name: 修复 FlowCone Rust 链接器与 ccache 兼容性
-        working-directory: /mnt/workdir/openwrt
-        shell: bash
-        run: |
-          set -euo pipefail
-          FLOWCONE_MAKEFILE="package/deng/luci-app-flowcone/openwrt/flowcone/Makefile"
-
-          if [[ ! -f "$FLOWCONE_MAKEFILE" ]] || \
-             ! grep -Eq '^CONFIG_PACKAGE_(flowcone|luci-app-flowcone)=(y|m)$' .config; then
-            echo '提示：当前配置未选择 FlowCone，跳过专用 Rust 链接器修复。'
-            exit 0
-          fi
-
-          # OpenWrt 开启 CONFIG_CCACHE 后，TARGET_CC 会变成：
-          #   ccache x86_64-openwrt-linux-musl-gcc
-          # Cargo 的 linker 字段只接受一个可执行文件路径，不能接受带空格的命令行。
-          # OpenWrt 在 rules.mk 中保留并导出 TARGET_CC_NOCACHE，供 Rust linker 使用。
-          if ! grep -Eq '^[[:space:]]*export[[:space:]]+TARGET_CC_NOCACHE' rules.mk; then
-            echo '错误：当前 OpenWrt rules.mk 未导出 TARGET_CC_NOCACHE，无法安全修复 FlowCone linker。' >&2
-            exit 1
-          fi
-
-          python3 - "$FLOWCONE_MAKEFILE" <<'PYPATCH'
-          from pathlib import Path
-          import sys
-
-          path = Path(sys.argv[1])
-          text = path.read_text(encoding='utf-8')
-          old = 'export CARGO_TARGET_$(RUST_TARGET_UPPER)_LINKER="$(TARGET_CC)";'
-          new = 'export CARGO_TARGET_$(RUST_TARGET_UPPER)_LINKER="$(TARGET_CC_NOCACHE)";'
-          old_count = text.count(old)
-
-          if old_count == 1:
-              text = text.replace(old, new, 1)
-              path.write_text(text, encoding='utf-8')
-              print('已将 FlowCone Cargo linker 改为 TARGET_CC_NOCACHE。')
-          elif old_count == 0 and new in text:
-              print('FlowCone Cargo linker 已经使用 TARGET_CC_NOCACHE，无需重复修改。')
-          else:
-              raise SystemExit(
-                  f'错误：FlowCone Makefile 中预期找到 1 条旧 linker 配置，实际找到 {old_count} 条。'
-                  '上游 Makefile 可能已变化，请检查后再更新补丁。'
-              )
-          PYPATCH
-
-          grep -nE 'CARGO_TARGET_.*_LINKER|CC_\$\(RUST_TARGET_UPPER\)' "$FLOWCONE_MAKEFILE"
-          if grep -Fq 'CARGO_TARGET_$(RUST_TARGET_UPPER)_LINKER="$(TARGET_CC)"' "$FLOWCONE_MAKEFILE"; then
-            echo '错误：FlowCone Cargo linker 仍然引用带 ccache 前缀的 TARGET_CC。' >&2
-            exit 1
-          fi
-          echo '修复完成：Rust 最终链接直接调用交叉 GCC；C/C++ 编译仍可使用 ccache。'
-          {
-            echo '### FlowCone Rust / ccache 兼容性'
-            echo '- Cargo linker：使用 `TARGET_CC_NOCACHE`（不含空格的真实交叉编译器路径）'
-            echo '- C/C++ 编译器：继续使用 `TARGET_CC`，保留 ccache 加速'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: 准备 OpenWrt 主机工具与交叉工具链
-        if: steps.config.outputs.honk_mode == 'daeuniverse'
-        working-directory: /mnt/workdir/openwrt
-        shell: bash
-        run: |
-          set -euo pipefail
-          JOBS="$(nproc)"
-          mkdir -p logs
-          echo '第一阶段：构建并安装 OpenWrt 主机工具（含 openssl、sed）。'
-          if ! make -j"$JOBS" tools/install V=s 2>&1 | tee logs/tools-install.log; then
-            echo '错误：OpenWrt 主机工具构建失败。' >&2
-            exit 1
-          fi
-          for tool in openssl sed; do
-            if [[ ! -x "staging_dir/host/bin/${tool}" ]]; then
-              echo "错误：tools/install 完成后仍缺少 staging_dir/host/bin/${tool}。" >&2
-              tail -n 120 logs/tools-install.log >&2 || true
-              exit 1
-            fi
-            echo "已验证主机工具：staging_dir/host/bin/${tool}"
-          done
-          echo '第二阶段：准备目标交叉工具链。'
-          if ! make -j"$JOBS" toolchain/install V=s 2>&1 | tee logs/toolchain-install.log; then
-            echo '错误：OpenWrt 目标交叉工具链安装失败。' >&2
-            exit 1
-          fi
-          echo '第三阶段：准备目标内核与目标侧 staging。'
-          if ! make -j"$JOBS" target/compile V=s 2>&1 | tee logs/target-compile.log; then
-            echo '错误：OpenWrt target/compile 失败，无法安全预构建依赖内核模块的软件包。' >&2
-            exit 1
-          fi
-          {
-            echo '### OpenWrt 工具链准备'
-            echo '- 主机工具：`tools/install` 成功；已验证 openssl、sed。'
-            echo '- 目标交叉工具链：`toolchain/install` 成功。'
-            echo '- 目标内核与 staging：`target/compile` 成功。'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: 预先构建并验证 DAEUniverse 核心软件包
-        id: daeuniverse_packages
-        if: steps.config.outputs.honk_mode == 'daeuniverse'
-        working-directory: /mnt/workdir/openwrt
-        shell: bash
-        env:
-          HONK_ENABLED: ${{ steps.config.outputs.honk_enabled }}
-          DAE_ENABLED: ${{ steps.config.outputs.dae_enabled }}
-        run: |
-          set -euo pipefail
-          JOBS="$(nproc)"
-          TARGETS=()
-          REQUIRED_PACKAGES=()
-
-          if [[ "$HONK_ENABLED" == true ]]; then
-            TARGETS+=(package/deng/daeuniverse/honk/compile)
-            REQUIRED_PACKAGES+=(honk)
-          fi
-          if [[ "$DAE_ENABLED" == true ]]; then
-            TARGETS+=(package/deng/daeuniverse/dae/compile)
-            REQUIRED_PACKAGES+=(dae)
-          fi
-          TARGETS+=(package/deng/daeuniverse/luci-app-daeuniverse/compile)
-          REQUIRED_PACKAGES+=(luci-app-daeuniverse)
-
-          if (( ${#TARGETS[@]} == 0 )); then
-            echo '错误：DAEUniverse 已选择，但没有任何可构建的软件包目标。' >&2
-            exit 1
-          fi
-
-          echo '正在单独构建 DAEUniverse 已选择的软件包：'
-          printf '  - %s\n' "${TARGETS[@]}"
-          if ! make -j"$JOBS" "${TARGETS[@]}" V=s 2>&1 | tee logs/daeuniverse-packages.log; then
-            echo '错误：DAEUniverse 软件包的独立构建失败。' >&2
-            echo '请检查 logs/daeuniverse-packages.log，以及 tools-install.log / toolchain-install.log。' >&2
-            exit 1
-          fi
-
-          # APK/IPK 文件名分别使用 package-version.apk / package_version.ipk。
-          for package in "${REQUIRED_PACKAGES[@]}"; do
-            if ! find bin/packages -type f \
-              \( -name "${package}-*.apk" -o -name "${package}_*.ipk" \) -print -quit 2>/dev/null | grep -q .; then
-              echo "错误：${package} 编译命令返回成功，但 bin/packages 中没有生成对应安装包。" >&2
-              echo '当前包输出目录：' >&2
-              find bin/packages -maxdepth 5 -type f 2>/dev/null | sort | tail -n 100 >&2 || true
-              echo 'DAEUniverse 构建日志末尾：' >&2
-              tail -n 160 logs/daeuniverse-packages.log >&2 || true
-              exit 1
-            fi
-            echo "已验证软件包：${package}"
-          done
-
-          {
-            echo '### DAEUniverse 软件包预构建验证'
-            echo '- 已在原始 package/deng 目录中编译已选择的软件包，并在预编译前准备好 OpenWrt host tools / toolchain。'
-            for package in "${REQUIRED_PACKAGES[@]}"; do
-              path="$(find bin/packages -type f \( -name "${package}-*.apk" -o -name "${package}_*.ipk" \) -print -quit 2>/dev/null || true)"
-              echo "- ${package}：\`${path:-未找到}\`"
-            done
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo 'daeuniverse_packages_ok=true' >> "$GITHUB_OUTPUT"
-
-      - name: 编译固件
+      - name: 编译 ImmortalWrt 固件
         id: compile
         working-directory: /mnt/workdir/openwrt
         shell: bash
         run: |
           set -euo pipefail
           JOBS="$(nproc)"
-          echo "开始并行编译：make -j${JOBS}"
-
+          echo "开始完整固件构建：make -j${JOBS}"
           if make -j"$JOBS" 2>&1 | tee logs/build-parallel.log; then
-            echo '并行编译成功。'
+            echo '并行构建成功。'
           else
-            echo '并行编译失败，正在以详细单线程模式重试一次。' >&2
+            echo '并行构建失败，使用单线程详细模式重试一次。' >&2
             if ! make -j1 V=s 2>&1 | tee logs/build-serial.log; then
-              echo '单线程重试仍然失败。' >&2
+              echo '错误：单线程重试仍然失败。' >&2
               exit 1
             fi
           fi
 
-          # 未选择任何 Honk 核心时，禁止其他脚本绕过 Kconfig 偷偷编译 Honk。
-          if [[ '${{ steps.config.outputs.honk_enabled }}' != 'true' ]] && \
-             grep -E 'honk-ebpf|honk-src/crates/honk-ebpf' logs/build-parallel.log logs/build-serial.log 2>/dev/null; then
-            echo '检测到未选择的 Honk eBPF 编译行为，拒绝发布。' >&2
+          # 检查核心包没有绕过预编译文件，意外调用上游源码编译器。
+          if grep -E 'build_honk_core\.sh|build_dae_core\.sh|ci/build-core\.sh' \
+            logs/build-parallel.log logs/build-serial.log 2>/dev/null; then
+            echo '错误：检测到 Honk/DAE 核心源码构建脚本被调用，拒绝发布。' >&2
             exit 1
           fi
 
           ccache -s 2>&1 | tee logs/ccache-stats.log || true
           {
-            echo '## 编译器缓存统计'
+            echo '## ccache 统计'
             echo '```text'
             ccache -s 2>&1 || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           echo 'compile_ok=true' >> "$GITHUB_OUTPUT"
 
-      - name: 收集固件与构建信息
+      - name: 收集固件并生成校验清单
         id: package
         if: steps.compile.outputs.compile_ok == 'true'
         working-directory: /mnt/workdir/openwrt
         shell: bash
         env:
           HONK_MODE: ${{ steps.config.outputs.honk_mode }}
-          KERNEL_PATCHVER: ${{ steps.config.outputs.kernel_patchver }}
-          CORE_MIN_KERNEL: ${{ steps.config.outputs.core_min_kernel }}
           HONK_ENABLED: ${{ steps.config.outputs.honk_enabled }}
           DAE_ENABLED: ${{ steps.config.outputs.dae_enabled }}
           FLOWCONE_ENABLED: ${{ steps.config.outputs.flowcone_enabled }}
-          HONK_CORE_COMMIT: ${{ steps.core.outputs.honk_core_commit }}
-          DAE_CORE_COMMIT: ${{ steps.core.outputs.dae_core_commit }}
-          BPF_LINKER_VERSION: ${{ steps.core.outputs.bpf_linker_version }}
-          BPF_LINKER_SHA256: ${{ steps.core.outputs.bpf_linker_sha256 }}
-          CARGO_ZIGBUILD_VERSION: ${{ steps.core.outputs.cargo_zigbuild_version }}
-          ZIG_VERSION: ${{ steps.core.outputs.zig_version }}
-          RUST_CHANNEL: ${{ steps.core.outputs.rust_channel }}
-          EBPF_CHANNEL: ${{ steps.core.outputs.ebpf_channel }}
-          CORE_RUST_VERSION: ${{ steps.core.outputs.rust_version }}
-          EBPF_RUST_VERSION: ${{ steps.core.outputs.ebpf_rust_version }}
-          DAE_GO_VERSION: ${{ steps.core.outputs.dae_go_version }}
-          DAE_GO_REQUIRED_VERSION: ${{ steps.core.outputs.dae_go_required_version }}
-          CLANG_VERSION: ${{ steps.core.outputs.clang_version }}
-          OPENWRT_HONK_REPO_COMMIT: ${{ steps.honk_sources.outputs.openwrt_honk_commit }}
-          DAEUNIVERSE_REPO_COMMIT: ${{ steps.honk_sources.outputs.daeuniverse_commit }}
+          OPENWRT_HONK_REPO_COMMIT: ${{ steps.sources.outputs.openwrt_honk_commit }}
+          DAEUNIVERSE_REPO_COMMIT: ${{ steps.sources.outputs.daeuniverse_commit }}
+          OPENWRT_HONK_CORE_COMMIT: ${{ steps.download.outputs.openwrt_honk_core_commit }}
+          OPENWRT_HONK_CORE_ARCHIVE: ${{ steps.download.outputs.openwrt_honk_core_archive }}
+          DAE_RELEASE_TAG: ${{ steps.dae_release.outputs.release_tag }}
+          DAE_RELEASE_URL: ${{ steps.dae_release.outputs.release_url }}
+          DAE_ASSET_VERSION: ${{ steps.dae_release.outputs.openwrt_asset_version }}
+          HONK_ASSET_NAME: ${{ steps.dae_release.outputs.honk_asset_name }}
+          DAE_ASSET_NAME: ${{ steps.dae_release.outputs.dae_asset_name }}
+          HONK_ASSET_SHA256: ${{ steps.dae_release.outputs.honk_asset_sha256 }}
+          DAE_ASSET_SHA256: ${{ steps.dae_release.outputs.dae_asset_sha256 }}
+          HONK_BINARY_SHA256: ${{ steps.dae_prebuilt.outputs.honk_binary_sha256 }}
+          DAE_BINARY_SHA256: ${{ steps.dae_prebuilt.outputs.dae_binary_sha256 }}
+          KERNEL_PATCHVER: ${{ steps.config.outputs.kernel_patchver }}
         run: |
           set -euo pipefail
           mapfile -t TARGET_DIRS < <(find bin/targets -mindepth 2 -maxdepth 2 -type d -print | sort)
           if [[ "${#TARGET_DIRS[@]}" -ne 1 ]]; then
-            printf '预期只有一个目标输出目录，实际找到 %s 个：\n' "${#TARGET_DIRS[@]}" >&2
+            printf '预期一个固件输出目录，实际发现 %s 个：\n' "${#TARGET_DIRS[@]}" >&2
             printf '  %s\n' "${TARGET_DIRS[@]}" >&2
             exit 1
           fi
-
           TARGET_DIR="${TARGET_DIRS[0]}"
-          rm -rf "$TARGET_DIR/packages"
-          find "$TARGET_DIR" -maxdepth 1 -type f \
-            \( -name '*-kernel.bin' -o -name '*-rootfs.img' -o -name '*-rootfs.img.gz' \) \
-            -delete
-
           install -m 0644 .config "$TARGET_DIR/config.build"
           BUILD_TIME="$(date '+%Y-%m-%d %H:%M:%S %Z')"
-          SOURCE_COMMIT="$(git -C /mnt/workdir/openwrt rev-parse HEAD)"
+          SOURCE_COMMIT="$(git rev-parse HEAD)"
           SOURCE_SHORT="${SOURCE_COMMIT:0:12}"
           TARGET_BOARD="$(sed -n 's/^CONFIG_TARGET_BOARD="\([^"]*\)"/\1/p' .config | head -n1)"
           TARGET_SUBTARGET="$(sed -n 's/^CONFIG_TARGET_SUBTARGET="\([^"]*\)"/\1/p' .config | head -n1)"
           TARGET_PROFILE="$(sed -n 's/^CONFIG_TARGET_PROFILE="\([^"]*\)"/\1/p' .config | head -n1)"
-          HOST_RUST_VERSION='未安装（所选组件不需要 Rust）'
-          HOST_CARGO_VERSION='未安装（所选组件不需要 Rust）'
-          if command -v rustc >/dev/null 2>&1; then
-            HOST_RUST_VERSION="$(rustc --version)"
-          fi
-          if command -v cargo >/dev/null 2>&1; then
-            HOST_CARGO_VERSION="$(cargo --version)"
-          fi
 
           cat > "$TARGET_DIR/BUILD_INFO.md" <<EOF
           # ImmortalWrt x86_64 固件
 
-          | 项目 | 内容 |
+          | 项目 | 信息 |
           |---|---|
           | 构建时间 | ${BUILD_TIME} |
-          | 源码仓库 | ${REPO_URL} |
+          | 固件源码 | ${REPO_URL} |
           | 分支 | ${REPO_BRANCH} |
-          | 提交 | ${SOURCE_COMMIT} |
+          | 源码提交 | ${SOURCE_COMMIT} |
           | 目标平台 | ${TARGET_BOARD}/${TARGET_SUBTARGET} |
-          | Linux 内核系列 | ${KERNEL_PATCHVER:-未记录} |
-          | openwrt-honk 最低内核 | ${CORE_MIN_KERNEL:-不适用} |
           | 设备配置 | ${TARGET_PROFILE:-未指定} |
-          | Go 版本 | $(go version) |
-          | Rust 主机版本 | ${HOST_RUST_VERSION} |
-          | Cargo 版本 | ${HOST_CARGO_VERSION} |
-          | Clang 版本 | $(clang --version | head -n1) |
-          | LuCI 代理实现 | ${HONK_MODE:-none} |
-          | Honk 核心 | ${HONK_ENABLED:-false} |
-          | DAE 核心 | ${DAE_ENABLED:-false} |
-          | FlowCone | ${FLOWCONE_ENABLED:-false} |
-          | Honk 源码提交 | ${HONK_CORE_COMMIT:-未启用} |
-          | DAE 源码提交 | ${DAE_CORE_COMMIT:-未启用} |
-          | bpf-linker | ${BPF_LINKER_VERSION:-未使用} |
-          | bpf-linker SHA-256 | ${BPF_LINKER_SHA256:-未使用} |
-          | cargo-zigbuild | ${CARGO_ZIGBUILD_VERSION:-未使用} |
-          | Zig | ${ZIG_VERSION:-未使用} |
-          | Rust stable / eBPF nightly | ${RUST_CHANNEL:-未使用} / ${EBPF_CHANNEL:-未使用} |
-          | Rustc stable / nightly | ${CORE_RUST_VERSION:-未使用} / ${EBPF_RUST_VERSION:-未使用} |
-          | DAE Go / 上游最低要求 | ${DAE_GO_VERSION:-未使用} / ${DAE_GO_REQUIRED_VERSION:-未启用} |
-          | Clang | ${CLANG_VERSION:-未使用} |
-          | openwrt-honk 仓库提交 | ${OPENWRT_HONK_REPO_COMMIT:-未记录} |
-          | daeuniverse 仓库提交 | ${DAEUNIVERSE_REPO_COMMIT:-未记录} |
+          | 内核系列 | ${KERNEL_PATCHVER:-未记录} |
+          | LuCI 代理实现 | ${HONK_MODE} |
+          | Honk 核心 | ${HONK_ENABLED} |
+          | DAE 核心 | ${DAE_ENABLED} |
+          | FlowCone | ${FLOWCONE_ENABLED} |
+          | openwrt-honk 仓库提交 | ${OPENWRT_HONK_REPO_COMMIT:-未使用} |
+          | openwrt-honk 核心提交 | ${OPENWRT_HONK_CORE_COMMIT:-未使用} |
+          | openwrt-honk 核心归档 | ${OPENWRT_HONK_CORE_ARCHIVE:-未使用} |
+          | DAEUniverse 仓库提交 | ${DAEUNIVERSE_REPO_COMMIT:-未使用} |
+          | DAEUniverse Release | ${DAE_RELEASE_TAG:-未使用} |
+          | DAEUniverse SDK 包版本 | ${DAE_ASSET_VERSION:-未使用} |
+          | DAEUniverse Honk 资产 | ${HONK_ASSET_NAME:-未使用} |
+          | DAEUniverse Honk 资产 SHA-256 | ${HONK_ASSET_SHA256:-未使用} |
+          | DAEUniverse Honk 核心 SHA-256 | ${HONK_BINARY_SHA256:-未使用} |
+          | DAEUniverse DAE 资产 | ${DAE_ASSET_NAME:-未使用} |
+          | DAEUniverse DAE 资产 SHA-256 | ${DAE_ASSET_SHA256:-未使用} |
+          | DAEUniverse DAE 核心 SHA-256 | ${DAE_BINARY_SHA256:-未使用} |
+          | 核心构建方式 | 使用上游预编译二进制；本工作流不编译 Honk / DAE 核心 |
           | 构建环境 | ubuntu-24.04 |
 
-          最终 OpenWrt 配置见 \`config.build\`。
-          发布文件的 SHA-256 校验值见 \`SHA256SUMS\`。
-          OpenWrt 原始校验清单（如存在）见 \`openwrt-sha256sums\`。
+          最终 OpenWrt 配置见 \\`config.build\\`；发布文件校验值见 \\`SHA256SUMS\\`。
           EOF
 
-          # OpenWrt 原始清单名为 sha256sums；本流程另生成 SHA256SUMS。
-          # 避免两个 Release 资产仅大小写不同，降低 GitHub 名称规范化冲突风险。
+          # OpenWrt 原始清单与自生成清单不能仅有大小写差异。
           if [[ -f "$TARGET_DIR/sha256sums" ]]; then
-            if [[ -e "$TARGET_DIR/openwrt-sha256sums" ]]; then
-              echo '::error::目标文件 openwrt-sha256sums 已存在，拒绝覆盖。'
-              exit 1
-            fi
+            [[ ! -e "$TARGET_DIR/openwrt-sha256sums" ]] || {
+              echo '错误：openwrt-sha256sums 已存在，拒绝覆盖。' >&2; exit 1;
+            }
             mv "$TARGET_DIR/sha256sums" "$TARGET_DIR/openwrt-sha256sums"
-            echo '已将 OpenWrt 原始校验清单重命名为 openwrt-sha256sums。'
           fi
-
-          (cd "$TARGET_DIR" && find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%f\0' \
+          (cd "$TARGET_DIR" && find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%f\\0' \
             | sort -z | xargs -0r sha256sum > SHA256SUMS)
 
-          # 上传前检查资产文件名（忽略大小写）必须唯一。
-          declare -A RELEASE_ASSET_NAMES=()
-          while IFS= read -r -d '' asset_path; do
-            asset_name="${asset_path##*/}"
-            asset_key="${asset_name,,}"
-            if [[ -n "${RELEASE_ASSET_NAMES[$asset_key]+x}" ]]; then
-              printf 'Release 资产文件名冲突：%s 与 %s（忽略大小写后相同）\n' \
-                "${RELEASE_ASSET_NAMES[$asset_key]}" "$asset_name" >&2
-              exit 1
-            fi
-            RELEASE_ASSET_NAMES[$asset_key]="$asset_name"
+          declare -A ASSET_NAMES=()
+          while IFS= read -r -d '' f; do
+            name="${f##*/}"; key="${name,,}"
+            [[ -z "${ASSET_NAMES[$key]+x}" ]] || {
+              echo "Release 文件名忽略大小写后冲突：${ASSET_NAMES[$key]} / $name" >&2; exit 1;
+            }
+            ASSET_NAMES[$key]="$name"
           done < <(find "$TARGET_DIR" -maxdepth 1 -type f -print0)
 
           echo "target_dir=$TARGET_DIR" >> "$GITHUB_OUTPUT"
-          echo "build_time=$BUILD_TIME" >> "$GITHUB_OUTPUT"
           echo "source_commit=$SOURCE_COMMIT" >> "$GITHUB_OUTPUT"
           echo "source_short=$SOURCE_SHORT" >> "$GITHUB_OUTPUT"
+          echo "build_time=$BUILD_TIME" >> "$GITHUB_OUTPUT"
           echo "target_board=$TARGET_BOARD" >> "$GITHUB_OUTPUT"
           echo "target_subtarget=$TARGET_SUBTARGET" >> "$GITHUB_OUTPUT"
           echo "target_profile=$TARGET_PROFILE" >> "$GITHUB_OUTPUT"
-
           {
-            echo '## 固件输出信息'
-            echo "- 固件目录：\`${TARGET_DIR}\`"
-            echo "- 源码提交：\`${SOURCE_SHORT}\`"
-            echo "- 设备配置：\`${TARGET_PROFILE:-未指定}\`"
-            echo "- x86 内核系列：\`${KERNEL_PATCHVER:-未记录}\`"
-            echo "- LuCI 代理实现：\`${HONK_MODE:-none}\`"
-            echo "- Honk 核心：\`${HONK_ENABLED:-false}\`；DAE 核心：\`${DAE_ENABLED:-false}\`"
-            echo "- Honk commit：\`${HONK_CORE_COMMIT:-未启用}\`；DAE commit：\`${DAE_CORE_COMMIT:-未启用}\`"
-            echo "- Rust stable：\`${RUST_CHANNEL:-未使用}\`（${CORE_RUST_VERSION:-未使用}）；eBPF nightly：\`${EBPF_CHANNEL:-未使用}\`（${EBPF_RUST_VERSION:-未使用}）"
-            echo "- bpf-linker：\`${BPF_LINKER_VERSION:-未使用}\`；Zig：\`${ZIG_VERSION:-未使用}\`；cargo-zigbuild：\`${CARGO_ZIGBUILD_VERSION:-未使用}\`"
-            echo "- Go：\`${DAE_GO_VERSION:-未使用}\`；Clang：\`${CLANG_VERSION:-未使用}\`"
-            echo '- 校验文件：`SHA256SUMS`'
+            echo '## 固件打包结果'
+            echo "- 输出目录：\`$TARGET_DIR\`"
+            echo "- 源码提交：\`$SOURCE_SHORT\`"
+            echo '- 已生成 SHA256SUMS，且 Release 文件名（忽略大小写）唯一。'
+            echo '- Honk / DAE 核心均来自上游预编译文件。'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 上传固件构建产物
@@ -1608,85 +858,74 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ImmortalWrt_x86_64_固件_${{ steps.package.outputs.source_short }}
-          path: |
-            /mnt/workdir/openwrt/${{ steps.package.outputs.target_dir }}/*
+          path: /mnt/workdir/openwrt/${{ steps.package.outputs.target_dir }}/*
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
 
-      - name: 生成 Release 信息
+      - name: 生成 Release 说明
         id: release_meta
         if: steps.package.outputs.target_dir != '' && env.UPLOAD_RELEASE == 'true'
         shell: bash
         env:
           HONK_MODE: ${{ steps.config.outputs.honk_mode }}
-          KERNEL_PATCHVER: ${{ steps.config.outputs.kernel_patchver }}
-          CORE_MIN_KERNEL: ${{ steps.config.outputs.core_min_kernel }}
           HONK_ENABLED: ${{ steps.config.outputs.honk_enabled }}
           DAE_ENABLED: ${{ steps.config.outputs.dae_enabled }}
           FLOWCONE_ENABLED: ${{ steps.config.outputs.flowcone_enabled }}
-          HONK_CORE_COMMIT: ${{ steps.core.outputs.honk_core_commit }}
-          DAE_CORE_COMMIT: ${{ steps.core.outputs.dae_core_commit }}
-          BPF_LINKER_VERSION: ${{ steps.core.outputs.bpf_linker_version }}
-          BPF_LINKER_SHA256: ${{ steps.core.outputs.bpf_linker_sha256 }}
-          CARGO_ZIGBUILD_VERSION: ${{ steps.core.outputs.cargo_zigbuild_version }}
-          ZIG_VERSION: ${{ steps.core.outputs.zig_version }}
-          RUST_CHANNEL: ${{ steps.core.outputs.rust_channel }}
-          EBPF_CHANNEL: ${{ steps.core.outputs.ebpf_channel }}
-          CORE_RUST_VERSION: ${{ steps.core.outputs.rust_version }}
-          EBPF_RUST_VERSION: ${{ steps.core.outputs.ebpf_rust_version }}
-          DAE_GO_VERSION: ${{ steps.core.outputs.dae_go_version }}
-          DAE_GO_REQUIRED_VERSION: ${{ steps.core.outputs.dae_go_required_version }}
-          CLANG_VERSION: ${{ steps.core.outputs.clang_version }}
-          OPENWRT_HONK_REPO_COMMIT: ${{ steps.honk_sources.outputs.openwrt_honk_commit }}
-          DAEUNIVERSE_REPO_COMMIT: ${{ steps.honk_sources.outputs.daeuniverse_commit }}
+          OPENWRT_HONK_REPO_COMMIT: ${{ steps.sources.outputs.openwrt_honk_commit }}
+          DAEUNIVERSE_REPO_COMMIT: ${{ steps.sources.outputs.daeuniverse_commit }}
+          OPENWRT_HONK_CORE_COMMIT: ${{ steps.download.outputs.openwrt_honk_core_commit }}
+          OPENWRT_HONK_CORE_ARCHIVE: ${{ steps.download.outputs.openwrt_honk_core_archive }}
+          DAE_RELEASE_TAG: ${{ steps.dae_release.outputs.release_tag }}
+          DAE_RELEASE_URL: ${{ steps.dae_release.outputs.release_url }}
+          DAE_ASSET_VERSION: ${{ steps.dae_release.outputs.openwrt_asset_version }}
+          HONK_ASSET_NAME: ${{ steps.dae_release.outputs.honk_asset_name }}
+          DAE_ASSET_NAME: ${{ steps.dae_release.outputs.dae_asset_name }}
+          HONK_ASSET_SHA256: ${{ steps.dae_release.outputs.honk_asset_sha256 }}
+          DAE_ASSET_SHA256: ${{ steps.dae_release.outputs.dae_asset_sha256 }}
+          HONK_BINARY_SHA256: ${{ steps.dae_prebuilt.outputs.honk_binary_sha256 }}
+          DAE_BINARY_SHA256: ${{ steps.dae_prebuilt.outputs.dae_binary_sha256 }}
         run: |
           set -euo pipefail
-          RELEASE_TAG="immortalwrt-x86_64-$(date '+%Y%m%d-%H%M')-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
-          RELEASE_NAME="ImmortalWrt x86_64 固件 · $(date '+%Y-%m-%d %H:%M %Z')"
-
+          TAG="immortalwrt-x86_64-$(date '+%Y%m%d-%H%M')-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          NAME="ImmortalWrt x86_64 固件 · $(date '+%Y-%m-%d %H:%M %Z')"
           cat > "$GITHUB_WORKSPACE/release-notes.md" <<EOF
           ## ImmortalWrt x86_64 固件
 
-          | 项目 | 详情 |
+          | 项目 | 信息 |
           |---|---|
           | 构建时间 | ${{ steps.package.outputs.build_time }} |
-          | 源码分支 | `${REPO_BRANCH}` |
-          | 源码提交 | `${{ steps.package.outputs.source_commit }}` |
-          | 目标平台 | `${{ steps.package.outputs.target_board }}/${{ steps.package.outputs.target_subtarget }}` |
-          | 设备配置 | `${{ steps.package.outputs.target_profile }}` |
-          | Linux 内核系列 | ${KERNEL_PATCHVER:-未记录} |
-          | openwrt-honk 最低内核 | ${CORE_MIN_KERNEL:-不适用} |
-          | LuCI 代理实现 | ${HONK_MODE:-none} |
-          | Honk 核心 | ${HONK_ENABLED:-false} |
-          | DAE 核心 | ${DAE_ENABLED:-false} |
-          | FlowCone | ${FLOWCONE_ENABLED:-false} |
-          | Honk 源码提交 | ${HONK_CORE_COMMIT:-未启用} |
-          | DAE 源码提交 | ${DAE_CORE_COMMIT:-未启用} |
-          | bpf-linker / Zig | ${BPF_LINKER_VERSION:-未使用} / ${ZIG_VERSION:-未使用} |
-          | bpf-linker SHA-256 | ${BPF_LINKER_SHA256:-未使用} |
-          | cargo-zigbuild | ${CARGO_ZIGBUILD_VERSION:-未使用} |
-          | Rust stable / eBPF nightly | ${RUST_CHANNEL:-未使用} / ${EBPF_CHANNEL:-未使用} |
-          | Rustc stable / nightly | ${CORE_RUST_VERSION:-未使用} / ${EBPF_RUST_VERSION:-未使用} |
-          | Go / DAE 上游最低要求 | ${DAE_GO_VERSION:-未使用} / ${DAE_GO_REQUIRED_VERSION:-未启用} |
-          | Clang | ${CLANG_VERSION:-未使用} |
-          | openwrt-honk 仓库提交 | ${OPENWRT_HONK_REPO_COMMIT:-未记录} |
-          | daeuniverse 仓库提交 | ${DAEUNIVERSE_REPO_COMMIT:-未记录} |
-          | 构建配置 | `config.build` |
-          | 校验文件 | `SHA256SUMS` |
-          | OpenWrt 原始校验清单 | `openwrt-sha256sums`（如存在） |
+          | 固件源码提交 | ${{ steps.package.outputs.source_commit }} |
+          | 目标平台 | ${{ steps.package.outputs.target_board }}/${{ steps.package.outputs.target_subtarget }} |
+          | 设备配置 | ${{ steps.package.outputs.target_profile }} |
+          | LuCI 代理实现 | ${HONK_MODE} |
+          | Honk 核心 | ${HONK_ENABLED} |
+          | DAE 核心 | ${DAE_ENABLED} |
+          | FlowCone | ${FLOWCONE_ENABLED} |
+          | openwrt-honk 仓库提交 | ${OPENWRT_HONK_REPO_COMMIT:-未使用} |
+          | openwrt-honk 核心提交 | ${OPENWRT_HONK_CORE_COMMIT:-未使用} |
+          | openwrt-honk 预编译归档 | ${OPENWRT_HONK_CORE_ARCHIVE:-未使用} |
+          | DAEUniverse 仓库提交 | ${DAEUNIVERSE_REPO_COMMIT:-未使用} |
+          | DAEUniverse Release | ${DAE_RELEASE_TAG:-未使用} |
+          | DAEUniverse SDK 包版本 | ${DAE_ASSET_VERSION:-未使用} |
+          | DAEUniverse Honk 资产 | ${HONK_ASSET_NAME:-未使用} |
+          | DAEUniverse Honk 资产 SHA-256 | ${HONK_ASSET_SHA256:-未使用} |
+          | DAEUniverse Honk 核心 SHA-256 | ${HONK_BINARY_SHA256:-未使用} |
+          | DAEUniverse DAE 资产 | ${DAE_ASSET_NAME:-未使用} |
+          | DAEUniverse DAE 资产 SHA-256 | ${DAE_ASSET_SHA256:-未使用} |
+          | DAEUniverse DAE 核心 SHA-256 | ${DAE_BINARY_SHA256:-未使用} |
 
-          ### 构建说明
-          - 本次固件基于 ImmortalWrt `${REPO_BRANCH}` 分支及上方记录的提交构建。
-          - `openwrt-honk` 模式调用其上游 `ci/build-core.sh`，使用 `ci/pins.env` 与 Honk 源码内的 Rust 工具链文件锁定版本，并校验 bpf-linker、Zig 下载校验值。
-          - `daeuniverse` 模式从包 Makefile 读取 Honk/DAE 源码 commit；Honk 的 bpf-linker 版本和 SHA-256 从对应 Honk commit 的 `.github/ci/pins.env` 获取，Zig 按上游 `latest` 规则解析并校验官方 SHA-256。
-          - 两种 Honk 核心的源码版本和工具链互不混用；未启用的核心不会安装其专属编译工具链。
-          - `luci-app-honk` 的稳定通道最低内核版本从当前上游 `ci/build-core.sh` 动态读取：${CORE_MIN_KERNEL:-不适用}；若低于要求，本工作流会在编译前停止。
-          - 刷写前请使用随附的 SHA-256 校验文件检查下载完整性。
+          ### 构建方式
+          - `luci-app-honk`：使用 kenzok8/openwrt-honk Makefile 中的预编译核心归档和 PKG_HASH，由 OpenWrt 下载/校验流程处理。
+          - `luci-app-daeuniverse`：从 QiuSimons/luci-app-daeuniverse 最新正式 Release 取得匹配 x86_64、包格式、版本号的预编译核心包；验证 GitHub SHA-256 后只提取静态核心。
+          - DAEUniverse 的 honk/dae 包 Makefile 在本次工作目录中改为仅安装预编译核心，不调用 build_honk_core.sh 或 build_dae_core.sh。
+          - 本次不安装 Honk/DAE 专用 Rust nightly、Zig、bpf-linker、cargo-zigbuild 或 Go 工具链，也不从这两个核心的源码编译二进制。
+          - FlowCone 如被选择，仍按需安装 stable Rust；该工具链与 Honk/DAE 无关。
+
+          固件文件请使用随附 `SHA256SUMS` 校验。构建配置见 `config.build`。
           EOF
-
-          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-          echo "name=$RELEASE_NAME" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
 
       - name: 发布 GitHub Release
         id: publish_release
@@ -1700,16 +939,14 @@ jobs:
           body_path: release-notes.md
           files: /mnt/workdir/openwrt/${{ steps.package.outputs.target_dir }}/*
           fail_on_unmatched_files: true
-          # 每次运行使用独立 Tag；顺序上传以避免并发资产元数据更新产生竞态。
           preserve_order: true
-          # 新 Tag 不应存在旧附件；不删除已有资产，避免不必要的 DELETE / PATCH。
           overwrite_files: false
           draft: false
           prerelease: false
           make_latest: true
           generate_release_notes: false
 
-      - name: 验证 GitHub Release 附件
+      - name: 验证 Release 附件
         if: steps.publish_release.outcome == 'success' && steps.package.outputs.target_dir != ''
         shell: bash
         env:
@@ -1718,34 +955,31 @@ jobs:
           TARGET_DIR: /mnt/workdir/openwrt/${{ steps.package.outputs.target_dir }}
         run: |
           set -euo pipefail
-          echo '正在从 GitHub API 检查 Release 附件……'
-          RELEASE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}")"
-          EXPECTED=0
-          while IFS= read -r -d '' local_file; do
-            asset_name="${local_file##*/}"
-            local_size="$(stat -c '%s' "$local_file")"
-            remote_size="$(jq -r --arg name "$asset_name" '.assets[] | select(.name == $name) | .size' <<< "$RELEASE_JSON" | head -n1)"
-            if [[ -z "$remote_size" || "$remote_size" == 'null' ]]; then
-              echo "::error::Release 缺少附件：${asset_name}"
-              exit 1
-            fi
-            if [[ "$remote_size" != "$local_size" ]]; then
-              echo "::error::附件大小不一致：${asset_name}（本地 ${local_size}，远端 ${remote_size}）"
-              exit 1
-            fi
-            printf '✓ %s（%s 字节）\n' "$asset_name" "$local_size"
-            EXPECTED=$((EXPECTED + 1))
-          done < <(find "$TARGET_DIR" -maxdepth 1 -type f -print0)
-
-          if [[ "$EXPECTED" -eq 0 ]]; then
-            echo '::error::没有找到待验证的 Release 附件。'
-            exit 1
-          fi
+          RELEASE_JSON="$RUNNER_TEMP/release-check.json"
+          curl -fsSL -H 'Accept: application/vnd.github+json' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" -o "$RELEASE_JSON"
+          python3 - "$RELEASE_JSON" "$TARGET_DIR" <<'PYRELEASE'
+          import json, sys
+          from pathlib import Path
+          release = json.loads(Path(sys.argv[1]).read_text())
+          target = Path(sys.argv[2])
+          remote = {a["name"]: a["size"] for a in release.get("assets", [])}
+          local = sorted(p for p in target.iterdir() if p.is_file())
+          if not local:
+              raise SystemExit("没有待验证的 Release 附件")
+          for path in local:
+              if path.name not in remote:
+                  raise SystemExit(f"Release 缺少附件：{path.name}")
+              if path.stat().st_size != remote[path.name]:
+                  raise SystemExit(f"附件大小不一致：{path.name}")
+              print(f"✓ {path.name} ({path.stat().st_size} bytes)")
+          print(f"Release 附件验证通过：{len(local)} 个文件")
+          PYRELEASE
           {
             echo '## Release 附件验证'
             echo "- Tag：\`${RELEASE_TAG}\`"
-            echo "- 验证通过：${EXPECTED} 个附件"
-            echo '- 检查项目：远端附件存在且文件大小与本地一致。'
+            echo '- 所有本地附件均存在于远端，且文件大小一致。'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 上传构建诊断日志
@@ -1757,42 +991,13 @@ jobs:
             /mnt/workdir/openwrt/logs/*.log
             /mnt/workdir/openwrt/logs/config.build
             /mnt/workdir/openwrt/logs/config.input
-            /mnt/workdir/openwrt/logs/honk-*.log
-            /mnt/workdir/openwrt/logs/dae-*.log
             /mnt/workdir/openwrt/.config
             /mnt/workdir/openwrt/tmp/.config-package.in
+            /mnt/workdir/openwrt/package/deng/daeuniverse/honk/files/honk-core.bin
+            /mnt/workdir/openwrt/package/deng/daeuniverse/dae/files/dae.bin
           if-no-files-found: ignore
           compression-level: 6
           retention-days: 14
-
-      - name: 清理过期的工作流运行记录
-        if: success()
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          # 不删除 Release 及其附件；仓库中可能还存在手动发布或其他工作流创建的版本。
-          
-          echo '正在清理过期的已完成工作流记录……'
-          CUTOFF="$(date -u -d "${WORKFLOW_RETENTION_DAYS} days ago" '+%Y-%m-%dT%H:%M:%SZ')"
-          mapfile -t OLD_RUNS < <(
-            gh run list --workflow "$GITHUB_WORKFLOW" --limit 100 \
-              --json databaseId,createdAt,status \
-              | jq -r --arg current "$GITHUB_RUN_ID" --arg cutoff "$CUTOFF" \
-                  --argjson keep "$KEEP_WORKFLOW_RUNS" '
-                    sort_by(.createdAt) | reverse | .[$keep:]
-                    | .[]
-                    | select((.databaseId | tostring) != $current)
-                    | select(.status == "completed" and .createdAt < $cutoff)
-                    | .databaseId'
-          )
-          for run_id in "${OLD_RUNS[@]}"; do
-            echo "正在删除旧工作流记录：$run_id"
-            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
-          done
 
       - name: 构建结果汇总
         if: always()
@@ -1803,12 +1008,14 @@ jobs:
             echo '| 阶段 | 结果 |'
             echo '|---|---|'
             echo '| 配置解析 | ${{ steps.config.outcome || '未运行' }} |'
+            echo '| DAEUniverse Release 版本解析 | ${{ steps.dae_release.outcome || '未运行/不适用' }} |'
+            echo '| DAEUniverse 预编译核心下载/校验 | ${{ steps.dae_prebuilt.outcome || '未运行/不适用' }} |'
             echo '| 源码下载 | ${{ steps.download.outcome || '未运行' }} |'
             echo '| 固件编译 | ${{ steps.compile.outcome || '未运行' }} |'
-            echo '| 固件收集 | ${{ steps.package.outcome || '未运行' }} |'
-            echo "| 代理实现 | ${{ steps.config.outputs.honk_mode || '未运行' }} |"
-            echo "| Honk 核心 | ${{ steps.config.outputs.honk_enabled || '未运行' }} |"
-            echo "| DAE 核心 | ${{ steps.config.outputs.dae_enabled || '未运行' }} |"
+            echo '| 固件打包 | ${{ steps.package.outcome || '未运行' }} |'
+            echo "| 代理实现 | ${{ steps.config.outputs.honk_mode || '未识别' }} |"
+            echo "| Honk 核心 | ${{ steps.config.outputs.honk_enabled || '未识别' }} |"
+            echo "| DAE 核心 | ${{ steps.config.outputs.dae_enabled || '未识别' }} |"
             echo
-            echo "工作流运行记录：[ #${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+            echo "工作流记录：[运行 #${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
           } >> "$GITHUB_STEP_SUMMARY"
