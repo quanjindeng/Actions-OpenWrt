@@ -459,10 +459,13 @@ jobs:
           selected = {}
           diagnostics = {}
           for package, (version, release_no) in requested.items():
-              # 资产命名：<pkg>_<PKG_VERSION>-r<PKG_RELEASE>_x86_64-openwrt-24.10.x.ipk
-              # 版本字段逐字匹配；SDK patch 版本允许 24.10.x，不要求与固件构建 SDK patch 完全相同。
+              # 资产命名：<pkg>_<filename-version>-r<PKG_RELEASE>_x86_64-openwrt-24.10.x.ipk
+              # OpenWrt 包版本可用 '~' 表示预发布/排序分隔符；上游 Release 文件名会将该字符
+              # 编码为 '.'。例如 PKG_VERSION=2026.12.27~62465a1，资产名使用
+              # 2026.12.27.62465a1。这里只允许 '~' 与 '.' 这一个已知等价编码，其他字符仍严格匹配。
+              version_pattern = "".join("[~.]" if char == "~" else re.escape(char) for char in version)
               pattern = re.compile(
-                  rf"^{re.escape(package)}_{re.escape(version)}-r{re.escape(release_no)}_x86_64-openwrt-(24\.10\.\d+)\.ipk$"
+                  rf"^{re.escape(package)}_{version_pattern}-r{re.escape(release_no)}_x86_64-openwrt-(24\.10\.\d+)\.ipk$"
               )
               name_matches = []
               seen = []
@@ -532,7 +535,7 @@ jobs:
               for key, val in values.items():
                   f.write(f"{key}={val}\n")
 
-          print("DAEUniverse 预编译资产解析成功：每个启用的核心均找到精确版本、架构和 24.10 系列 IPK。")
+          print("DAEUniverse 预编译资产解析成功：每个启用的核心均匹配包版本（兼容 ~/. 文件名编码）、架构和 24.10 系列 IPK。")
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
               summary.write("### DAEUniverse 预编译核心版本\n")
               for package, item in selected.items():
