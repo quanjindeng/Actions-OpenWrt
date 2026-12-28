@@ -1,4 +1,4 @@
-# ImmortalWrt x86_64 固件构建工作流 V10
+# ImmortalWrt x86_64 固件构建工作流 V12
 # Honk / DAE 核心全部使用上游已发布的预编译二进制；本工作流不编译这两个核心。
 # kenzok8/openwrt-honk：由上游 honk/Makefile 下载带 PKG_HASH 的预编译归档。
 # QiuSimons/luci-app-daeuniverse：从上游最新 Release 下载匹配版本的 x86_64 APK/IPK，提取核心后仅打包。
@@ -412,92 +412,134 @@ jobs:
         run: |
           set -euo pipefail
           REPO_DIR=package/deng/daeuniverse
-          RELEASE_JSON="$RUNNER_TEMP/daeuniverse-latest-release.json"
-          curl -fsSL --retry 5 --retry-delay 3 \
+          RELEASES_JSON="$RUNNER_TEMP/daeuniverse-releases.json"
+          # 不只查询 /releases/latest：该接口偶尔会与 Release 页面资产索引不同步。
+          # 读取最近 100 个正式 Release，再分别为每个核心寻找最新的精确版本匹配资产。
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
             -H 'Accept: application/vnd.github+json' \
             -H 'X-GitHub-Api-Version: 2022-11-28' \
             -H "Authorization: Bearer $GH_TOKEN" \
-            https://api.github.com/repos/QiuSimons/luci-app-daeuniverse/releases/latest \
-            -o "$RELEASE_JSON"
+            'https://api.github.com/repos/QiuSimons/luci-app-daeuniverse/releases?per_page=100' \
+            -o "$RELEASES_JSON"
 
-          # 这里只把 IPK 当作“预编译 ELF 的载体”，不将其安装到固件。
-          # IPK 的数据区是 data.tar.gz，避免解析 OpenWrt 25.12+ APKv3/ADB 格式。
-          python3 - "$RELEASE_JSON" "$REPO_DIR" "$HONK_ENABLED" "$DAE_ENABLED" "$GITHUB_OUTPUT" <<'PYSELECT'
+          python3 - "$RELEASES_JSON" "$REPO_DIR" "$HONK_ENABLED" "$DAE_ENABLED" "$GITHUB_OUTPUT" <<'PYSELECT'
           import json, os, re, sys
           from pathlib import Path
 
-          release_file, repo_dir, honk_enabled, dae_enabled, output = sys.argv[1:]
+          releases_file, repo_dir, honk_enabled, dae_enabled, output = sys.argv[1:]
           repo = Path(repo_dir)
-          release = json.loads(Path(release_file).read_text(encoding="utf-8"))
-          if release.get("draft") or release.get("prerelease"):
-              raise SystemExit("最新 DAEUniverse Release 不是正式发布版本，拒绝使用。")
+          releases = json.loads(Path(releases_file).read_text(encoding="utf-8"))
+          if not isinstance(releases, list):
+              raise SystemExit("GitHub Release API 返回格式错误：预期为数组。")
+          releases = [r for r in releases if not r.get("draft") and not r.get("prerelease")]
+          releases.sort(key=lambda r: r.get("published_at") or r.get("created_at") or "", reverse=True)
+          if not releases:
+              raise SystemExit("DAEUniverse 没有可用的正式 Release。")
 
-          assets = release.get("assets", [])
-          selected = {}
-          versions_seen = {}
+          def read_make_var(makefile: Path, key: str) -> str:
+              text = makefile.read_text(encoding="utf-8")
+              match = re.search(rf"(?m)^\s*{re.escape(key)}\s*:?=\s*([^#\r\n]+?)\s*$", text)
+              if not match:
+                  raise SystemExit(f"无法从 {makefile} 读取 {key}")
+              return match.group(1).strip().strip("\"'")
+
+          requested = {}
           for package, enabled in (("honk", honk_enabled == "true"), ("dae", dae_enabled == "true")):
               if not enabled:
                   continue
               makefile = repo / package / "Makefile"
-              text = makefile.read_text(encoding="utf-8")
-              def value(key):
-                  m = re.search(rf"(?m)^{re.escape(key)}\s*:=\s*(\S+)\s*$", text)
-                  if not m:
-                      raise SystemExit(f"无法从 {makefile} 读取 {key}")
-                  return m.group(1)
-              pkg_version = value("PKG_VERSION")
-              pkg_release = value("PKG_RELEASE").removeprefix("r")
-              if not pkg_release.isdigit():
-                  raise SystemExit(f"{package} 的 PKG_RELEASE 格式无法识别：{pkg_release}")
+              if not makefile.is_file():
+                  raise SystemExit(f"核心 Makefile 不存在：{makefile}")
+              version = read_make_var(makefile, "PKG_VERSION")
+              release_no = read_make_var(makefile, "PKG_RELEASE").removeprefix("r")
+              if not release_no.isdigit():
+                  raise SystemExit(f"{package} 的 PKG_RELEASE 格式无法识别：{release_no}")
+              requested[package] = (version, release_no)
 
-              # x86_64 + OpenWrt 24.10 IPK；只提取静态核心，不复用包元数据。
+          selected = {}
+          diagnostics = {}
+          for package, (version, release_no) in requested.items():
+              # 资产命名：<pkg>_<PKG_VERSION>-r<PKG_RELEASE>_x86_64-openwrt-24.10.x.ipk
+              # 版本字段逐字匹配；SDK patch 版本允许 24.10.x，不要求与固件构建 SDK patch 完全相同。
               pattern = re.compile(
-                  rf"^{re.escape(package)}_{re.escape(pkg_version)}-r{pkg_release}_x86_64-openwrt-(24\.10\.\d+)\.ipk$"
+                  rf"^{re.escape(package)}_{re.escape(version)}-r{re.escape(release_no)}_x86_64-openwrt-(24\.10\.\d+)\.ipk$"
               )
-              candidates = []
-              for asset in assets:
-                  match = pattern.fullmatch(asset.get("name", ""))
-                  if not match:
-                      continue
-                  platform_version = match.group(1)
-                  digest = asset.get("digest") or ""
-                  if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
-                      raise SystemExit(f"Release 资产缺少 GitHub SHA-256 digest：{asset.get('name')}")
-                  candidates.append((tuple(int(x) for x in platform_version.split(".")), platform_version, asset))
-              if not candidates:
+              name_matches = []
+              seen = []
+              for release in releases:
+                  for asset in release.get("assets", []):
+                      name = asset.get("name", "")
+                      if name.startswith(package + "_"):
+                          seen.append((release.get("tag_name", ""), name))
+                      match = pattern.fullmatch(name)
+                      if not match:
+                          continue
+                      sdk_version = match.group(1)
+                      sdk_tuple = tuple(int(part) for part in sdk_version.split("."))
+                      published = release.get("published_at") or release.get("created_at") or ""
+                      digest = (asset.get("digest") or "").lower()
+                      sha256 = digest.split(":", 1)[1] if re.fullmatch(r"sha256:[0-9a-f]{64}", digest) else ""
+                      name_matches.append((published, sdk_tuple, release, asset, sdk_version, sha256))
+              diagnostics[package] = seen
+              wanted = f"{package} {version}-r{release_no}, x86_64, OpenWrt 24.10.x IPK"
+              if not name_matches:
+                  recent = "\n".join(f"  - {tag}: {name}" for tag, name in seen[:40]) or "  - API 未返回任何该核心资产"
                   raise SystemExit(
-                      f"最新 Release 中没有与 {package} {pkg_version}-r{pkg_release}、"
-                      "x86_64、OpenWrt 24.10 系列匹配的 IPK 预编译包。"
+                      f"找不到精确匹配的 DAEUniverse 预编译资产：{wanted}。\n"
+                      f"已检查最近 {len(releases)} 个正式 Release。该核心相关资产如下：\n{recent}"
                   )
-              candidates.sort(key=lambda item: item[0], reverse=True)
-              _, platform_version, asset = candidates[0]
-              selected[package] = asset
-              versions_seen[package] = platform_version
+              # 文件名匹配与摘要可用性分开处理，避免把 digest 缺失误报为“没有 IPK”。
+              verified_name_matches = [item for item in name_matches if item[5]]
+              if not verified_name_matches:
+                  names = "\n".join(f"  - {item[3]['name']}（Release：{item[2].get('tag_name', '')}）" for item in name_matches)
+                  raise SystemExit(
+                      f"已找到匹配资产，但 GitHub API 未提供可验证的 SHA-256 digest：{wanted}。\n{names}"
+                  )
+              # 优先最新 Release；同一 Release 如果同时发布多个 24.10 SDK patch，则选择最高 patch。
+              verified_name_matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+              _, _, release, asset, sdk_version, sha256 = verified_name_matches[0]
+              selected[package] = {
+                  "release": release,
+                  "asset": asset,
+                  "sdk_version": sdk_version,
+                  "sha256": sha256,
+              }
 
-          if len(set(versions_seen.values())) > 1:
-              raise SystemExit(f"Honk 与 DAE 预编译包来自不同 SDK 版本：{versions_seen}")
-          chosen_version = next(iter(versions_seen.values()), "")
-          values = {
-              "release_tag": release.get("tag_name", ""),
-              "release_url": release.get("html_url", ""),
-              "openwrt_asset_version": chosen_version,
-          }
-          for package, asset in selected.items():
+          # 每个核心单独记录来源 Release，避免假定 Honk 与 DAE 必须在同一个 Release 中发布。
+          tags = []
+          urls = []
+          sdk_versions = []
+          values = {}
+          for package, item in selected.items():
+              release = item["release"]
+              asset = item["asset"]
+              tags.append(f"{package}={release.get('tag_name', '')}")
+              urls.append(f"{package}={release.get('html_url', '')}")
+              sdk_versions.append(f"{package}={item['sdk_version']}")
               values[f"{package}_asset_name"] = asset["name"]
               values[f"{package}_asset_url"] = asset["browser_download_url"]
-              values[f"{package}_asset_sha256"] = asset["digest"].split(":", 1)[1].lower()
+              values[f"{package}_asset_sha256"] = item["sha256"]
+              values[f"{package}_release_tag"] = release.get("tag_name", "")
+              values[f"{package}_release_url"] = release.get("html_url", "")
+              print(f"{package}: {asset['name']}")
+              print(f"  Release: {release.get('tag_name')} ({release.get('html_url')})")
+              print(f"  SHA-256: {item['sha256']}")
+
+          values["release_tag"] = "; ".join(tags)
+          values["release_url"] = "; ".join(urls)
+          values["openwrt_asset_version"] = "; ".join(sdk_versions)
           with Path(output).open("a", encoding="utf-8") as f:
               for key, val in values.items():
                   f.write(f"{key}={val}\n")
-          print(f"已选取 DAEUniverse Release：{release.get('tag_name')}")
-          print("核心载体：OpenWrt 24.10 IPK（只提取 /usr/bin 下的静态 ELF）")
-          for package, asset in selected.items():
-              print(f"  {package}: {asset['name']} ({asset['digest']})")
+
+          print("DAEUniverse 预编译资产解析成功：每个启用的核心均找到精确版本、架构和 24.10 系列 IPK。")
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
               summary.write("### DAEUniverse 预编译核心版本\n")
-              summary.write(f"- Release：`{release.get('tag_name', '')}`\n")
-              summary.write(f"- 资产平台：OpenWrt `{chosen_version}`（IPK 仅作为核心二进制载体）\n")
-              summary.write("- 核心包只提取静态 ELF，不安装上游 IPK，也不引入其依赖元数据。\n")
+              for package, item in selected.items():
+                  summary.write(f"- **{package}**：`{item['asset']['name']}`\n")
+                  summary.write(f"  - Release：[`{item['release'].get('tag_name', '')}`]({item['release'].get('html_url', '')})\n")
+                  summary.write(f"  - OpenWrt SDK：`{item['sdk_version']}`；SHA-256：`{item['sha256']}`\n")
+              summary.write("- IPK 仅作为核心二进制载体；不会安装上游 IPK 或引入其包依赖。\n")
           PYSELECT
 
       - name: 下载、校验并提取 DAEUniverse 预编译核心
@@ -917,7 +959,7 @@ jobs:
 
           ### 构建方式
           - `luci-app-honk`：使用 kenzok8/openwrt-honk Makefile 中的预编译核心归档和 PKG_HASH，由 OpenWrt 下载/校验流程处理。
-          - `luci-app-daeuniverse`：从 QiuSimons/luci-app-daeuniverse 最新正式 Release 取得匹配 x86_64、包格式、版本号的预编译核心包；验证 GitHub SHA-256 后只提取静态核心。
+          - `luci-app-daeuniverse`：从 QiuSimons/luci-app-daeuniverse 最近的正式 Release 中，分别查找与本地 Honk/DAE 包版本、x86_64 和 OpenWrt 24.10 系列匹配的 IPK；验证 GitHub SHA-256 后只提取静态核心。
           - DAEUniverse 的 honk/dae 包 Makefile 在本次工作目录中改为仅安装预编译核心，不调用 build_honk_core.sh 或 build_dae_core.sh。
           - 本次不安装 Honk/DAE 专用 Rust nightly、Zig、bpf-linker、cargo-zigbuild 或 Go 工具链，也不从这两个核心的源码编译二进制。
           - FlowCone 如被选择，仍按需安装 stable Rust；该工具链与 Honk/DAE 无关。
