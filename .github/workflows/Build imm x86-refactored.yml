@@ -697,7 +697,7 @@ jobs:
           PYVERIFYSS
           SS_FEATURE_COUNT="$(wc -l < logs/passwall-shadowsocks-features.list | tr -d ' ')"
           SS_PACKAGE_COUNT="$(wc -l < logs/passwall-shadowsocks-packages.list | tr -d ' ')"
-          SS_DISABLED_SUMMARY="已禁用 ${SS_FEATURE_COUNT} 个 PassWall/PassWall2 功能开关及 ${SS_PACKAGE_COUNT} 个 Shadowsocks 核心/插件包"
+          printf -v SS_DISABLED_SUMMARY '已禁用 %s 个 PassWall/PassWall2 功能开关及 %s 个 Shadowsocks 核心/插件包' "$SS_FEATURE_COUNT" "$SS_PACKAGE_COUNT"
 
           if [[ "$HONK_MODE" == openwrt-honk ]]; then
             grep -q '^CONFIG_PACKAGE_luci-app-honk=y$' .config || {
@@ -1254,7 +1254,8 @@ jobs:
             }
             mv "$TARGET_DIR/sha256sums" "$TARGET_DIR/openwrt-sha256sums"
           fi
-          (cd "$TARGET_DIR" && find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%f\\0' \
+          # 使用 NUL 分隔文件名，正确支持空格/特殊字符。
+          (cd "$TARGET_DIR" && find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -print0 \\
             | sort -z | xargs -0r sha256sum > SHA256SUMS)
 
           declare -A ASSET_NAMES=()
