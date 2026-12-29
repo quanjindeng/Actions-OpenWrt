@@ -1244,7 +1244,7 @@ jobs:
           | 核心构建方式 | 使用上游预编译二进制；本工作流不编译 Honk / DAE 核心 |
           | 构建环境 | ubuntu-24.04 |
 
-          最终 OpenWrt 配置见 \\`config.build\\`；发布文件校验值见 \\`SHA256SUMS\\`。
+          最终 OpenWrt 配置见 \`config.build\`；发布文件校验值见 \`SHA256SUMS\`。
           EOF
 
           # OpenWrt 原始清单与自生成清单不能仅有大小写差异。
@@ -1255,8 +1255,7 @@ jobs:
             mv "$TARGET_DIR/sha256sums" "$TARGET_DIR/openwrt-sha256sums"
           fi
           # 使用 NUL 分隔文件名，正确支持空格/特殊字符。
-          (cd "$TARGET_DIR" && find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -print0 \\
-            | sort -z | xargs -0r sha256sum > SHA256SUMS)
+          (cd "$TARGET_DIR" && find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -print0 | sort -z | xargs -0r sha256sum > SHA256SUMS)
 
           declare -A ASSET_NAMES=()
           while IFS= read -r -d '' f; do
